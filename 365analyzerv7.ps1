@@ -15,7 +15,7 @@ Features:
 - XLSX report generation with advanced formatting
 
 .NOTES
-Version: 7.0
+Version: 8.0
 Requires: PowerShell 5.1+, ExchangeOnlineManagement, Microsoft.Graph modules, Microsoft Excel
 Permissions: Exchange administrative privileges and Microsoft Graph permissions
 
@@ -23,7 +23,7 @@ Permissions: Exchange administrative privileges and Microsoft Graph permissions
 Install-Module ExchangeOnlineManagement -Scope CurrentUser -Force
 Install-Module Microsoft.Graph.Authentication -Scope CurrentUser -Force
 Install-Module Microsoft.Graph.Users -Scope CurrentUser -Force
-
+Install-Module Microsoft.Graph.Users.Actions -Scope CurrentUser -Force
 Install-Module Microsoft.Graph.Identity.SignIns -Scope CurrentUser -Force
 #>
 
@@ -585,7 +585,7 @@ function Generate-ProfessionalReport {
     $report = @"
 # Microsoft 365 Environment Analysis Report
 **Generated:** $(Get-Date -Format "yyyy-MM-dd HH:mm:ss")
-**Tool:** Microsoft 365 Management Tool v7.0
+**Tool:** Microsoft 365 Management Tool v8.0
 
 ## Executive Summary
 This report provides a comprehensive analysis of the Microsoft 365 environment, including Exchange Online configuration and Entra ID (Azure AD) security posture.
@@ -691,7 +691,7 @@ $(if ($entraUserGrid.Rows.Count -gt 0) {
 ## Technical Details
 
 ### Environment Information
-- **Tool Version:** 7.0
+- **Tool Version:** 8.0
 - **Report Generated:** $(Get-Date -Format "yyyy-MM-dd HH:mm:ss")
 - **Exchange Connection:** $(if ($script:currentExchangeConnection) { "Active" } else { "Inactive" })
 - **Graph Connection:** $(if ($script:graphConnection) { "Active" } else { "Inactive" })
@@ -782,7 +782,7 @@ function Generate-ObsidianNote {
     $note += "- [ ] Maintain MFA compliance`n"
     
     $note += "`n## Technical Notes`n`n"
-    $note += "Tool: Microsoft 365 Management Tool v7.0`n"
+    $note += "Tool: Microsoft 365 Management Tool v8.0`n"
     $note += "Generated: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')`n"
     $note += "Exchange: $(if ($script:currentExchangeConnection) { 'Active' } else { 'Inactive' })`n"
     $note += "Graph: $(if ($script:graphConnection) { 'Active' } else { 'Inactive' })`n`n"
@@ -912,7 +912,7 @@ function Generate-UnifiedProfessionalReport {
     # Build report content dynamically to avoid here-string issues
     $report = "Microsoft 365 Comprehensive Management Report`n"
     $report += "Generated: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')`n"
-    $report += "Tool: Microsoft 365 Management Tool v7.0`n`n"
+    $report += "Tool: Microsoft 365 Management Tool v8.0`n`n"
     
     $report += "Executive Summary`n"
     
@@ -1287,7 +1287,7 @@ function Generate-UnifiedProfessionalReport {
     # Technical Details
     $report += "Technical Details`n`n"
     $report += "Environment Information`n"
-    $report += "- Tool Version: 7.0`n"
+    $report += "- Tool Version: 8.0`n"
     $report += "- Report Generated: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')`n"
     $report += "- Exchange Connection: $(if ($script:currentExchangeConnection) { 'Active' } else { 'Inactive' })`n"
     $report += "- Graph Connection: $(if ($script:graphConnection) { 'Active' } else { 'Inactive' })`n`n"
@@ -1668,7 +1668,7 @@ function Generate-UnifiedObsidianNote {
     # Technical Details
     $note += "## Technical Details`n`n"
     $note += "### Environment Information`n"
-    $note += "- Tool Version: 7.0`n"
+    $note += "- Tool Version: 8.0`n"
     $note += "- Report Generated: $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')`n"
     $note += "- Exchange Connection: $(if ($script:currentExchangeConnection) { 'Active' } else { 'Inactive' })`n"
     $note += "- Graph Connection: $(if ($script:graphConnection) { 'Active' } else { 'Inactive' })`n`n"
@@ -1822,6 +1822,7 @@ $script:graphConnectionAttempted = $false
 $script:requiredGraphModules = @(
     @{Name="Microsoft.Graph.Authentication"; MinVersion="2.0"},
     @{Name="Microsoft.Graph.Users"; MinVersion="2.0"},
+    @{Name="Microsoft.Graph.Users.Actions"; MinVersion="2.0"},
     @{Name="Microsoft.Graph.Identity.SignIns"; MinVersion="2.0"}
 )
 $script:graphScopes = @(
