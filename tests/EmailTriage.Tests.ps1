@@ -938,6 +938,47 @@ Operational note: the pack contains the line REMEDIATE_FAILED:Unknown remediatio
         Test-TriageConfirmedIncident -Text 'The incident is not confirmed.' | Should -Be $false
     }
 
+    It 'keeps a River Run technician note in the review and the ticket drafts' {
+        $ticket = @"
+Service Ticket #1000121
+Summary: Suspicious sign-in
+Contact: Connie Larson
+Email:
+user12@example.com
+Cc: user34@example.com
+
+Initial Description:
+Please check this alert.
+
+--- Discussion ---
+
+[2026-10-16T14:15:00Z] Connie Larson
+Was this email real?
+
+[2026-10-16T14:45:00Z] Chris Knospe <user11@example.com>
+I already told Connie this was our own notice and that she does not need to reset her password. We can leave the mailbox as it is.
+
+All the best,
+user11@example.com
+"@
+        $guidance = Get-TriageRiverRunGuidance -Text $ticket
+        $guidance | Should -Match 'user11@example.com'
+        $guidance | Should -Match 'does not need to reset her password'
+        $guidance | Should -Not -Match 'user34@example.com'
+        $guidance | Should -Not -Match 'user12@example.com'
+        $guidance | Should -Match 'Do not contradict'
+        $brief = New-TriageBecReviewBrief -Facts ([pscustomobject]@{ mailbox = 'connie@contoso.com'; ticket = $ticket })
+        $brief | Should -Match 'user11@example.com'
+        $brief | Should -Match 'does not need to reset her password'
+        $notes = New-TriageMemberberryNoteBrief -Review 'The notice was ours.' -Audience 'client' -Ticket $ticket
+        $notes | Should -Match 'user11@example.com'
+        $notes | Should -Match 'Do not contradict'
+        $alert = New-TriageAlertReviewBrief -Alert $ticket -TicketNumber '1000121'
+        $alert | Should -Match 'leave the mailbox as it is'
+        Get-TriageBecReviewSystemPrompt -ConfirmedIncident $false | Should -Match 'river-run.com address'
+        (Get-TriageRiverRunGuidance -Text 'Cc: user6@example.com') | Should -Be ''
+    }
+
     It 'passes a technician revision into the review and the notes' {
         $brief = New-TriageBecReviewBrief -Facts ([pscustomobject]@{
             mailbox = 'a@contoso.com'
