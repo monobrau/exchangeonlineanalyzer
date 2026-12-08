@@ -145,7 +145,7 @@ function setStatus(id, text, tone) {
 function setBusy(busy) {
   state.busyDepth = Math.max(0, (state.busyDepth || 0) + (busy ? 1 : -1));
   state.busy = state.busyDepth > 0;
-  ['btnRefresh', 'btnScan', 'btnTriage', 'btnEnrich', 'btnNotes', 'btnReviseReview', 'btnReviseNotes', 'btnPost', 'btnRepull', 'btnReviewAgain', 'btnTenants', 'btnFindUser', 'btnReturn', 'btnSetStatus', 'btnAddTenant', 'btnExoAuth', 'btnGraphAuth'].forEach((id) => {
+  ['btnRefresh', 'btnScan', 'btnMultiScan', 'btnTriage', 'btnEnrich', 'btnNotes', 'btnReviseReview', 'btnReviseNotes', 'btnPost', 'btnRepull', 'btnReviewAgain', 'btnTenants', 'btnFindUser', 'btnReturn', 'btnSetStatus', 'btnAddTenant', 'btnExoAuth', 'btnGraphAuth'].forEach((id) => {
     const el = $(id);
     if (el) el.disabled = state.busy;
   });
@@ -2360,6 +2360,163 @@ async function triageAlert() {
   setStatus('scanStatus', refs ? `Alert review ready. ${refs}` : 'Alert review ready. Edit the internal note, then post it.');
 }
 
+function switchHunterMode() {
+  const mode = $('hunterMode').value;
+  const isSingle = mode === 'single';
+  $('singleUserSection').hidden = !isSingle;
+  $('multiUserSection').hidden = isSingle;
+  $('btnScan').hidden = !isSingle;
+  $('btnMultiScan').hidden = isSingle;
+  $('btnTriage').hidden = !isSingle;
+  $('btnReturn').hidden = !isSingle;
+  if (mode === 'single') {
+    $('ticketTitle').textContent = 'Mailbox and status';
+    $('btnStartWithoutTicket').hidden = true;
+  } else {
+    $('ticketTitle').textContent = 'Multi-account investigation';
+    $('btnStartWithoutTicket').hidden = false;
+  }
+  syncAccountScope();
+}
+
+function syncAccountScope() {
+  const scope = $('accountScope').value;
+  $('specificAccountsRow').hidden = scope !== 'specific';
+}
+
+const INVESTIGATION_PRESETS = {
+  'full-compromise': {
+    name: 'Full compromise review',
+    instructions: 'Review all accounts for signs of compromise including suspicious inbox rules, forwarding rules, unusual sign-in patterns, risky sign-ins, MFA changes, OAuth app consents, mailbox delegation changes, and suspicious message activity. Flag any indicators of account takeover or malicious activity.',
+  },
+  'suspicious-rules': {
+    name: 'Suspicious inbox rules & forwarding',
+    instructions: 'Focus on inbox rules and forwarding configurations. Flag hidden rules, rules that forward or redirect messages externally, rules that delete messages, and any forwarding addresses (ForwardingSmtpAddress, ForwardingAddress). Check for mailbox delegates with FullAccess or SendAs rights.',
+  },
+  'risky-signins': {
+    name: 'Impossible travel & risky sign-ins',
+    instructions: 'Analyze sign-in logs for impossible travel patterns (logins from geographically distant locations within a short time), risky sign-ins flagged by Azure AD, unfamiliar locations, or concurrent sessions from multiple countries. Flag suspicious IP addresses and authentication patterns.',
+  },
+  'email-blast': {
+    name: 'Mass-mail / Email blast investigation',
+    instructions: 'Identify accounts that sent mass emails or were involved in email blast activity. Look for high-volume outbound messages, messages sent to large recipient lists, messages flagged as spam, and patterns indicating compromised accounts used for phishing or spam campaigns.',
+  },
+  'mfa-changes': {
+    name: 'MFA & auth method changes',
+    instructions: 'Review MFA registration and authentication method changes. Flag accounts where MFA was disabled, new authentication methods were registered (especially phone numbers or authenticator apps), or authentication methods were removed. Check for suspicious timing of these changes relative to other events.',
+  },
+  'oauth-review': {
+    name: 'OAuth app consent review',
+    instructions: 'Review OAuth application consents and delegated permissions. Flag high-risk permissions (Mail.ReadWrite, Mail.Send, Files.ReadWrite.All, User.ReadWrite.All), recently consented apps, apps from unknown publishers, and apps with suspicious names or permission scopes.',
+  },
+};
+
+async function getInvestigationInstructions() {
+  const type = $('investigationType').value;
+  const custom = $('customInstructions').value.trim();
+  if (custom) return custom;
+  if (type && INVESTIGATION_PRESETS[type]) {
+    return INVESTIGATION_PRESETS[type].instructions;
+  }
+  return 'Review the accounts for security concerns and suspicious activity.';
+}
+
+async function getUserListForInvestigation() {
+  const scope = $('accountScope').value;
+  if (scope === 'all') {
+    return { mode: 'all', users: [] };
+  }
+  const raw = $('userList').value.trim();
+  if (!raw) throw new Error('Enter at least one user email address.');
+  const lines = raw.split(/[\r\n,]+/).map((line) => line.trim()).filter(Boolean);
+  if (!lines.length) throw new Error('Enter at least one user email address.');
+  return { mode: 'specific', users: lines };
+}
+
+function appendMultiProgressLog(text) {
+  const log = $('multiProgressLog');
+  if (!log) return;
+  const now = new Date();
+  const stamp = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
+  log.textContent += `[${stamp}] ${text}\n`;
+  log.scrollTop = log.scrollHeight;
+}
+
+async function runMultiAccountInvestigation() {
+  const tenant = selectedTenant();
+  if (!tenant) throw new Error('Add a tenant below and sign in to Exchange and Graph.');
+  if (!tenant.graphAuthenticated && !tenant.exchangeAuthenticated) {
+    throw new Error('Sign in with Exchange Auth, then Graph Auth, before the investigation.');
+  }
+  const userList = await getUserListForInvestigation();
+  const instructions = await getInvestigationInstructions();
+  const days = Math.max(1, Math.min(90, parseInt($('multiWindowDays').value, 10) || 7));
+  const hasTicket = state.ticket && state.ticket.ticketId;
+
+  $('multiProgress').hidden = false;
+  $('multiProgressLog').textContent = '';
+  setStatus('scanStatus', '');
+
+  const params = {
+    mode: userList.mode,
+    users: userList.users,
+    instructions,
+    days,
+    ticketId: hasTicket ? String(state.ticket.ticketId) : null,
+    ticketContent: hasTicket ? (state.ticket.ticketContent || '') : '',
+    companyName: hasTicket ? (state.ticket.companyName || '') : '',
+  };
+
+  appendMultiProgressLog(`Starting multi-account investigation (${userList.mode === 'all' ? 'all accounts' : `${userList.users.length} account(s)`})`);
+  appendMultiProgressLog(`Window: ${days} day(s)`);
+  appendMultiProgressLog(`Instructions: ${instructions.slice(0, 100)}${instructions.length > 100 ? '...' : ''}`);
+
+  const clientNumber = tenant.clientNumber;
+  await ensureWorker(clientNumber);
+
+  const data = await api(`/api/tenants/${clientNumber}/multi-hunter`, {
+    method: 'POST',
+    body: JSON.stringify(params),
+  }, 600000);
+
+  if (!data || !data.ok) {
+    throw new Error(data?.error || 'Multi-account investigation failed.');
+  }
+
+  appendMultiProgressLog(`Investigation complete. Processed ${data.accountCount || 0} account(s).`);
+  if (data.findings) {
+    appendMultiProgressLog(`Findings summary: ${data.findings}`);
+  }
+
+  state.review = data.report || '';
+  $('review').value = state.review;
+  $('btnReviseReview').hidden = false;
+  $('btnNotes').hidden = hasTicket ? false : true;
+  showOutput('review');
+  setStatus('scanStatus', `Multi-account investigation finished. ${data.accountCount || 0} account(s) reviewed.`);
+}
+
+function startWithoutTicket() {
+  state.ticket = null;
+  $('ticketCard').hidden = false;
+  $('workBar').hidden = false;
+  $('workBarTitle').textContent = 'Multi-account investigation (no ticket)';
+  if ($('ticketSetup')) $('ticketSetup').open = true;
+  switchHunterMode();
+}
+
+$('btnStartWithoutTicket').addEventListener('click', startWithoutTicket);
+$('hunterMode').addEventListener('change', switchHunterMode);
+$('accountScope').addEventListener('change', syncAccountScope);
+$('investigationType').addEventListener('change', () => {
+  const type = $('investigationType').value;
+  if (type && INVESTIGATION_PRESETS[type]) {
+    $('customInstructions').placeholder = INVESTIGATION_PRESETS[type].instructions;
+  } else {
+    $('customInstructions').placeholder = "e.g., 'Review for any signs of compromise in all accounts' or 'Find email blast tickets related to phishing campaign from sender@evil.com'";
+  }
+});
+
 $('btnTriage').addEventListener('click', () => {
   setBusy(true);
   triageAlert().catch((e) => setStatus('scanStatus', e.message, 'bad')).finally(() => setBusy(false));
@@ -2369,6 +2526,13 @@ $('btnScan').addEventListener('click', () => {
   runScan().catch((e) => {
     setStatus('scanStatus', e.message, 'bad');
     if (state.audit && state.span) $('btnReviewAgain').hidden = false;
+  }).finally(() => setBusy(false));
+});
+$('btnMultiScan').addEventListener('click', () => {
+  setBusy(true);
+  runMultiAccountInvestigation().catch((e) => {
+    setStatus('scanStatus', e.message, 'bad');
+    appendMultiProgressLog(`ERROR: ${e.message}`);
   }).finally(() => setBusy(false));
 });
 $('btnReviewAgain').addEventListener('click', () => {
@@ -2418,5 +2582,6 @@ $('btnDeleteFilter').addEventListener('click', () => {
   try { deleteSavedFilter(); } catch (e) { setStatus('queueStatus', e.message, 'bad'); }
 });
 syncHours();
+switchHunterMode();
 refreshQueue().catch((e) => setStatus('queueStatus', e.message, 'bad'));
 refreshTenants().catch(() => {});
