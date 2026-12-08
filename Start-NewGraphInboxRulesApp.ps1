@@ -11,7 +11,10 @@ param(
     [switch]$SaveToWCM = $false,
     [string]$TenantId = $null,
     [switch]$UseDeviceCode = $false,
-    [switch]$UpdateExisting = $false
+    [switch]$UpdateExisting = $false,
+    [switch]$ReplaceExisting = $false,
+    [string]$LoginHint = $null,
+    [string]$RecordUid = $null
 )
 
 $ErrorActionPreference = 'Stop'

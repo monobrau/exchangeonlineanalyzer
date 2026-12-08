@@ -1577,6 +1577,10 @@ function Invoke-GraphAppCreateWithWcmSave {
 
         [switch]$UpdateExisting,
 
+        [switch]$ReplaceExisting,
+
+        [string]$LoginHint,
+
         [switch]$NoWait
     )
     $launcherPath = Join-Path $ProjectRoot 'Start-NewGraphInboxRulesApp.ps1'
@@ -1597,7 +1601,8 @@ function Invoke-GraphAppCreateWithWcmSave {
         $resultPath = Join-Path $env:TEMP 'EOA-GraphAppCreate-result.json'
         $logPath = Join-Path $env:TEMP 'EOA-GraphAppCreate-last.log'
     }
-    foreach ($p in @($resultPath, $logPath, "${logPath}.err")) {
+    $devicePath = if ($logPath) { $logPath -replace '-last\.log$','-device.json' } else { $null }
+    foreach ($p in @($resultPath, $logPath, "${logPath}.err", $devicePath)) {
         if ($p -and (Test-Path -LiteralPath $p)) {
             Remove-Item -LiteralPath $p -Force -ErrorAction SilentlyContinue
         }
@@ -1609,11 +1614,43 @@ function Invoke-GraphAppCreateWithWcmSave {
         [void]$argList.Add('-UpdateExisting')
     } else {
         [void]$argList.Add('-SaveToWCM')
+        if ($ReplaceExisting) { [void]$argList.Add('-ReplaceExisting') }
     }
     if (-not [string]::IsNullOrWhiteSpace($TenantId)) {
         $tid = $TenantId.Trim()
         [void]$argList.Add('-TenantId')
         [void]$argList.Add($tid)
+    }
+    if ($LoginHint -and $LoginHint -match '@') {
+        [void]$argList.Add('-LoginHint')
+        [void]$argList.Add($LoginHint.Trim())
+    }
+    $onWindows = [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows)
+    $prevAuto = $env:EOA_GRAPH_APP_AUTOCONFIRM
+    $prevDevice = $env:EOA_GRAPH_APP_DEVICE_FILE
+    $userCode = $null
+    $verificationUri = $null
+    if (-not $onWindows) {
+        [void]$argList.Add('-UseDeviceCode')
+        $env:EOA_GRAPH_APP_AUTOCONFIRM = '1'
+        $audience = if (-not [string]::IsNullOrWhiteSpace($TenantId)) { $TenantId.Trim() } else { 'organizations' }
+        $scope = 'https://graph.microsoft.com/Application.ReadWrite.All https://graph.microsoft.com/AppRoleAssignment.ReadWrite.All https://graph.microsoft.com/Organization.Read.All offline_access openid profile'
+        $dc = Invoke-RestMethod -Method POST -Uri "https://login.microsoftonline.com/$audience/oauth2/v2.0/devicecode" -ContentType 'application/x-www-form-urlencoded' -Body @{
+            client_id = '14d82eec-204b-4c2f-b7e8-296a70dab67e'
+            scope     = $scope
+        }
+        $userCode = [string]$dc.user_code
+        $verificationUri = if ($dc.verification_uri) { [string]$dc.verification_uri } else { 'https://login.microsoft.com/device' }
+        $deviceDoc = @{
+            user_code         = $userCode
+            verification_uri  = $verificationUri
+            device_code       = [string]$dc.device_code
+            interval          = [int]$dc.interval
+            expires_in        = [int]$dc.expires_in
+            audience          = $audience
+        } | ConvertTo-Json -Compress
+        [System.IO.File]::WriteAllText($devicePath, $deviceDoc)
+        $env:EOA_GRAPH_APP_DEVICE_FILE = $devicePath
     }
     # Interactive console required for browser sign-in and Read-Host (Y/n). Redirecting stdout breaks both.
     $prevJobEnv = $env:EOA_GRAPH_APP_JOB_ID
@@ -1633,16 +1670,28 @@ function Invoke-GraphAppCreateWithWcmSave {
         } else {
             Remove-Item Env:EOA_GRAPH_APP_JOB_ID -ErrorAction SilentlyContinue
         }
+        if ($null -ne $prevAuto -and $prevAuto -ne '') {
+            $env:EOA_GRAPH_APP_AUTOCONFIRM = $prevAuto
+        } else {
+            Remove-Item Env:EOA_GRAPH_APP_AUTOCONFIRM -ErrorAction SilentlyContinue
+        }
+        if ($null -ne $prevDevice -and $prevDevice -ne '') {
+            $env:EOA_GRAPH_APP_DEVICE_FILE = $prevDevice
+        } else {
+            Remove-Item Env:EOA_GRAPH_APP_DEVICE_FILE -ErrorAction SilentlyContinue
+        }
     }
     if ($NoWait) {
         return [pscustomobject]@{
-            Started   = $true
-            ProcessId = $proc.Id
-            Process   = $proc
-            ResultPath = $resultPath
-            LogPath   = $logPath
-            ExitCode  = $null
-            Result    = $null
+            Started         = $true
+            ProcessId       = $proc.Id
+            Process         = $proc
+            ResultPath      = $resultPath
+            LogPath         = $logPath
+            ExitCode        = $null
+            Result          = $null
+            UserCode        = $userCode
+            VerificationUri = $verificationUri
         }
     }
     $result = $null

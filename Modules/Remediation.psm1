@@ -1757,6 +1757,82 @@ function Test-RemediationLogLicenseLimit {
     return [string]$Message -match '(?i)licen[cs]|premium|retention|more than \d+ days|within the last \d+|older than \d+|only available for the last|maximum retention|start date .{0,80}(past|ago|retention|days)|start time .{0,80}(past|ago|within|days)'
 }
 
+# Reads whether unified audit is on and searchable. With -EnableIfOff it turns ingestion on, the only tenant change a planned pull makes.
+function Invoke-RemediationAuditReadiness {
+    param([switch]$EnableIfOff)
+    $state = [ordered]@{ Enabled = $null; CanSearch = [bool](Get-Command Search-UnifiedAuditLog -ErrorAction SilentlyContinue); TurnedOn = $false; TurnedOnAt = ''; Reason = '' }
+    $changes = New-Object System.Collections.Generic.List[object]
+    $clip = { param($e) Get-RemediationBecAuditClip ([string]$e.Exception.Message -replace '\s+', ' ') 300 }
+    $readEnabled = { [bool](Get-AdminAuditLogConfig -ErrorAction Stop).UnifiedAuditLogIngestionEnabled }
+    if (-not (Get-Command Get-AdminAuditLogConfig -ErrorAction SilentlyContinue)) {
+        $state.Reason = 'Get-AdminAuditLogConfig is not in this Exchange session, so whether unified audit logging is on could not be read.'
+        return [pscustomobject]@{ State = [pscustomobject]$state; Changes = $changes.ToArray() }
+    }
+    try { $state.Enabled = & $readEnabled }
+    catch {
+        $state.Reason = ('Whether unified audit logging is on could not be read: {0}' -f (& $clip $_))
+        return [pscustomobject]@{ State = [pscustomobject]$state; Changes = $changes.ToArray() }
+    }
+    if ($state.Enabled -or -not $EnableIfOff) {
+        if (-not $state.Enabled) { $state.Reason = 'Unified audit logging is off in this tenant, so no audit events were recorded.' }
+        return [pscustomobject]@{ State = [pscustomobject]$state; Changes = $changes.ToArray() }
+    }
+    if (-not (Get-Command Set-AdminAuditLogConfig -ErrorAction SilentlyContinue)) {
+        $state.Reason = 'Unified audit logging is off in this tenant. This account cannot run Set-AdminAuditLogConfig (it needs the Organization Management role), so it was not turned on and no audit events were recorded.'
+        return [pscustomobject]@{ State = [pscustomobject]$state; Changes = $changes.ToArray() }
+    }
+    $setCommand = 'Set-AdminAuditLogConfig -UnifiedAuditLogIngestionEnabled $true'
+    try {
+        try {
+            Set-AdminAuditLogConfig -UnifiedAuditLogIngestionEnabled $true -ErrorAction Stop
+        }
+        catch {
+            if ([string]$_.Exception.Message -notmatch 'Enable-OrganizationCustomization' -or -not (Get-Command Enable-OrganizationCustomization -ErrorAction SilentlyContinue)) { throw }
+            Enable-OrganizationCustomization -ErrorAction Stop
+            [void]$changes.Add([pscustomobject]@{ time = (Get-Date).ToString('o'); command = 'Enable-OrganizationCustomization' })
+            Set-AdminAuditLogConfig -UnifiedAuditLogIngestionEnabled $true -ErrorAction Stop
+        }
+        [void]$changes.Add([pscustomobject]@{ time = (Get-Date).ToString('o'); command = $setCommand })
+    }
+    catch {
+        $state.Reason = ('Unified audit logging is off in this tenant. Turning it on failed: {0}' -f (& $clip $_))
+        return [pscustomobject]@{ State = [pscustomobject]$state; Changes = $changes.ToArray() }
+    }
+    try { $state.Enabled = & $readEnabled } catch { $state.Enabled = $false }
+    if ($state.Enabled) {
+        $state.TurnedOn = $true
+        $state.TurnedOnAt = (Get-Date).ToString('yyyy-MM-dd h:mm tt')
+        $state.Reason = ('Turned on unified audit logging for this tenant at {0}. It can take up to 60 minutes to start, and earlier activity was not recorded.' -f $state.TurnedOnAt)
+    }
+    else {
+        $state.Reason = ('{0} ran, but Get-AdminAuditLogConfig still reports unified audit logging off. It is not confirmed on.' -f $setCommand)
+    }
+    return [pscustomobject]@{ State = [pscustomobject]$state; Changes = $changes.ToArray() }
+}
+
+function Get-RemediationUalEmptyReason {
+    param($AuditState, [string]$SearchError = '', [string]$What = 'audit events')
+    if ($AuditState -and -not $AuditState.CanSearch) {
+        return ('This account cannot run Search-UnifiedAuditLog (it needs the View-Only Audit Logs or Audit Logs role), so no {0} were searched.' -f $What)
+    }
+    if ($SearchError) {
+        if (Test-RemediationLogLicenseLimit $SearchError) { return ('The unified audit search was refused by the license or retention: {0}' -f $SearchError) }
+        return ('The unified audit search failed: {0}' -f $SearchError)
+    }
+    if ($AuditState -and $AuditState.TurnedOn) {
+        return ('Unified audit logging was only just turned on, so {0} from before {1} were not recorded.' -f $What, $AuditState.TurnedOnAt)
+    }
+    if ($AuditState -and $AuditState.Enabled -eq $false) {
+        return ('Unified audit logging is off in this tenant, so no {0} were recorded.' -f $What)
+    }
+    return ('The unified audit search returned no {0} for this mailbox in this window. Auditing is on; new events can take 30 minutes to 24 hours to appear.' -f $What)
+}
+
+function Test-RemediationSignInNonPremium {
+    param([string]$Message)
+    return [string]$Message -match '(?i)RequestFromNonPremiumTenant|NonPremiumTenant|tenant does not have a premium license|need(s)? (an )?(Azure AD|Entra ID) (Premium|P1)'
+}
+
 function Get-RemediationShorterLogDays {
     param([int]$Days)
     foreach ($step in @(60, 30, 21, 14, 7)) {
@@ -1811,7 +1887,7 @@ function Get-RemediationBecAuditLogSet {
     $set = @{}
     foreach ($part in ($Matches[1] -split ',')) {
         $key = $part.Trim().ToLowerInvariant()
-        if ($key -in @('trace', 'ual', 'sharing', 'files', 'dlp', 'alerts', 'signins', 'apps')) {
+        if ($key -in @('trace', 'ual', 'sharing', 'files', 'dlp', 'alerts', 'signins', 'apps', 'ualsignins', 'rules', 'forwarding')) {
             $set[$key] = $true
         }
     }
@@ -2121,6 +2197,101 @@ function Resolve-RemediationSignInUserId {
     return ''
 }
 
+function Select-RemediationUalSignInReviewSet {
+    param($Rows)
+    $items = New-Object System.Collections.Generic.List[object]
+    foreach ($row in $Rows) {
+        if (-not $row) { continue }
+        $created = ''
+        if ($row.PSObject.Properties['Created']) { $created = [string]$row.Created }
+        elseif ($row.PSObject.Properties['CreationDate']) { $created = [string]$row.CreationDate }
+        elseif ($row.PSObject.Properties['CreatedDateTime']) { $created = [string]$row.CreatedDateTime }
+        $user = ''
+        if ($row.PSObject.Properties['User']) { $user = [string]$row.User }
+        elseif ($row.PSObject.Properties['UserIds']) { $user = [string]$row.UserIds }
+        elseif ($row.PSObject.Properties['UserPrincipalName']) { $user = [string]$row.UserPrincipalName }
+        $ip = ''
+        if ($row.PSObject.Properties['IP']) { $ip = [string]$row.IP }
+        elseif ($row.PSObject.Properties['IPAddress']) { $ip = [string]$row.IPAddress }
+        elseif ($row.PSObject.Properties['ClientIP']) { $ip = [string]$row.ClientIP }
+        $loc = ''
+        if ($row.PSObject.Properties['Location']) { $loc = [string]$row.Location }
+        $app = ''
+        if ($row.PSObject.Properties['App']) { $app = [string]$row.App }
+        elseif ($row.PSObject.Properties['AppDisplayName']) { $app = [string]$row.AppDisplayName }
+        $result = ''
+        if ($row.PSObject.Properties['Result']) { $result = [string]$row.Result }
+        elseif ($row.PSObject.Properties['ResultStatus']) { $result = [string]$row.ResultStatus }
+        $auth = ''
+        if ($row.PSObject.Properties['Auth']) { $auth = [string]$row.Auth }
+        elseif ($row.PSObject.Properties['AuthMethods']) { $auth = [string]$row.AuthMethods }
+        if ($row.PSObject.Properties['AuditData'] -and $row.AuditData) {
+            $ad = $null
+            try { $ad = if ($row.AuditData -is [string]) { $row.AuditData | ConvertFrom-Json } else { $row.AuditData } } catch { $ad = $null }
+            if ($ad) {
+                if (-not $ip -and $ad.ClientIP) { $ip = [string]$ad.ClientIP }
+                if (-not $ip -and $ad.ActorIpAddress) { $ip = [string]$ad.ActorIpAddress }
+                if (-not $result -and $ad.ResultStatus) { $result = [string]$ad.ResultStatus }
+                if (-not $loc -and $ad.City) { $loc = [string]$ad.City }
+                if (-not $loc -and $ad.Country) { $loc = [string]$ad.Country }
+                if ($ad.ExtendedProperties) {
+                    foreach ($prop in @($ad.ExtendedProperties)) {
+                        if (-not $prop) { continue }
+                        $pname = [string]$prop.Name
+                        $pval = [string]$prop.Value
+                        if (-not $auth -and $pname -eq 'UserAuthenticationMethod') { $auth = $pval }
+                        if (-not $app -and $pname -eq 'AppDisplayName') { $app = $pval }
+                        if (-not $loc -and $pname -match '^(?i)city|location|country$') { $loc = $pval }
+                    }
+                }
+            }
+        }
+        if (-not $loc) { $loc = 'Unknown' }
+        [void]$items.Add([pscustomobject]@{
+            Created  = $created
+            User     = $user
+            IP       = $ip
+            Location = $loc
+            App      = $app
+            Result   = $result
+            Auth     = $auth
+        })
+    }
+    $count = $items.Count
+    if ($count -eq 0) { return [pscustomobject]@{ Count = 0; Shown = @() } }
+    $grouped = @{}
+    foreach ($item in $items) {
+        $name = [string]$item.Location
+        if (-not $grouped.ContainsKey($name)) { $grouped[$name] = 0 }
+        $grouped[$name]++
+    }
+    $baselineName = ''
+    $baselineCount = -1
+    foreach ($name in @($grouped.Keys)) {
+        if ($grouped[$name] -gt $baselineCount) { $baselineCount = $grouped[$name]; $baselineName = $name }
+    }
+    $alert = New-Object System.Collections.Generic.List[object]
+    $base = New-Object System.Collections.Generic.List[object]
+    if ($grouped.Count -gt 1 -and $baselineName) {
+        foreach ($item in $items) {
+            if ($item.Location -eq $baselineName) {
+                if ($base.Count -lt 5) { [void]$base.Add($item) }
+            }
+            elseif ($alert.Count -lt 20) { [void]$alert.Add($item) }
+        }
+    }
+    else {
+        $take = [Math]::Min(8, $items.Count)
+        for ($i = 0; $i -lt $take; $i++) { [void]$alert.Add($items[$i]) }
+        $start = [Math]::Max($take, $items.Count - 5)
+        for ($i = $start; $i -lt $items.Count; $i++) { [void]$base.Add($items[$i]) }
+    }
+    $shown = New-Object System.Collections.Generic.List[object]
+    foreach ($item in $alert) { [void]$shown.Add($item) }
+    foreach ($item in $base) { [void]$shown.Add($item) }
+    return [pscustomobject]@{ Count = $count; Shown = $shown.ToArray() }
+}
+
 function Get-RemediationBecAudit {
     param(
         [Parameter(Mandatory = $true)][string]$Command,
@@ -2137,6 +2308,23 @@ function Get-RemediationBecAudit {
     }
     $subjectHint = ''
     if ($Command -match '\|SUBJECT:([^|]+)') { $subjectHint = $Matches[1].Trim() }
+    $mcpTicket = ''
+    $mcpClient = ''
+    if ($Command -match '\|TICKET:([^|]+)') { $mcpTicket = ($Matches[1] -replace '\D', '') }
+    if ($Command -match '\|CLIENT:([^|]+)') { $mcpClient = $Matches[1].Trim() }
+    $mcpTrace = $null
+    $mcpAudit = $null
+    $mcpSignIns = $null
+    $mcpUalSignIns = $null
+    $ualSignInCount = 0
+    $ualSignInReview = @()
+    $ualSignInsSearched = $false
+    $graphSignInCount = 0
+    $signInsNonPremium = $false
+    $inboxRules = $null
+    $forwards = $null
+    $auditState = $null
+    $tenantChanges = New-Object System.Collections.Generic.List[object]
     $start = (Get-Date).ToUniversalTime().AddDays(-2)
     $end = (Get-Date).ToUniversalTime()
     if ($Command -match '\|START:([^|]+)') {
@@ -2297,8 +2485,81 @@ function Get-RemediationBecAudit {
     }
 
     if (-not $ExchangeAuthenticated) {
-        [void]$notes.Add('Exchange auth was not available, so inbox state, message trace, and unified audit were not pulled.')
+        [void]$notes.Add('Exchange Online was not signed in for this pull, so inbox state, message trace, and unified audit were not pulled.')
     } else {
+        $anyAudit = (& $wantLog 'ualsignins') -or (& $wantLog 'ual') -or (& $wantLog 'sharing') -or (& $wantLog 'files') -or (& $wantLog 'dlp')
+        if ($anyAudit) {
+            $readiness = Invoke-RemediationAuditReadiness -EnableIfOff:($Command -match '\|ENABLEAUDIT\b')
+            $auditState = $readiness.State
+            foreach ($change in @($readiness.Changes)) { [void]$tenantChanges.Add($change) }
+            if ($auditState.Reason) { [void]$notes.Add([string]$auditState.Reason) }
+        }
+        if (& $wantLog 'ualsignins') {
+            if (-not (Get-Command Get-UnifiedAuditLogs -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'ExportUtils.psm1'))) {
+                Import-Module (Join-Path $PSScriptRoot 'ExportUtils.psm1') -Global -DisableNameChecking -ErrorAction SilentlyContinue
+            }
+            if (-not $auditState.CanSearch) {
+                [void]$notes.Add((Get-RemediationUalEmptyReason -AuditState $auditState -What 'sign-in events'))
+            }
+            elseif (Get-Command Get-UnifiedAuditLogs -ErrorAction SilentlyContinue) {
+                $searchErrors = New-Object System.Collections.Generic.List[string]
+                $logonRows = @()
+                try {
+                    $logonArgs = @{
+                        StartDate = $start
+                        EndDate = $end
+                        SelectedUsers = @($user)
+                        RecordTypes = @('AzureActiveDirectoryStsLogon', 'AzureActiveDirectory')
+                        IncludeExchangeItemAggregated = $false
+                    }
+                    $ualCmd = Get-Command Get-UnifiedAuditLogs -ErrorAction SilentlyContinue
+                    if ($ualCmd -and $ualCmd.Parameters.ContainsKey('SearchErrors')) { $logonArgs.SearchErrors = $searchErrors }
+                    # Get-UnifiedAuditLogs returns ,ArrayList; @() around the call would keep it as one row.
+                    $logonRaw = Get-UnifiedAuditLogs @logonArgs
+                    $logonRows = @($logonRaw | Where-Object { $_ -and ([string]$_.Operations -match '^(UserLoggedIn|UserLoginFailed)$') })
+                } catch {
+                    $searchErrors.Add([string]$_.Exception.Message)
+                }
+                $mcpUalSignIns = $logonRows
+                $ualSignInCount = $logonRows.Count
+                $ualSignInsSearched = ($logonRows.Count -gt 0 -or $searchErrors.Count -eq 0)
+                $pickedSignIns = Select-RemediationUalSignInReviewSet -Rows $logonRows
+                # Shown is already an array of rows. Calling ToArray here enumerates those rows and fails.
+                $ualSignInReview = @($pickedSignIns.Shown)
+                if ($logonRows.Count -gt 0) {
+                    [void]$notes.Add(('Unified audit sign-in events (UserLoggedIn, UserLoginFailed): {0} for this mailbox in this window. The review shows the alert-window rows and a short baseline ({1} rows), not every event.' -f $logonRows.Count, $ualSignInReview.Count))
+                } else {
+                    $searchError = if ($searchErrors.Count) { [string]$searchErrors[0] } else { '' }
+                    [void]$notes.Add(('Unified audit sign-in events: none. {0}' -f (Get-RemediationUalEmptyReason -AuditState $auditState -SearchError $searchError -What 'sign-in events')))
+                }
+            } else {
+                [void]$notes.Add('Unified audit sign-in events were not pulled. The audit helper did not load. Run the threat check again.')
+            }
+        }
+        if (& $wantLog 'rules') {
+            try {
+                $inboxRules = @(Get-RemediationInboxRules -Mailbox $user)
+                [void]$notes.Add(('Inbox rules: {0} for this mailbox, including hidden rules.' -f $inboxRules.Count))
+            } catch {
+                $inboxRules = $null
+                [void]$notes.Add(('Inbox rules were not pulled: {0}' -f $_.Exception.Message))
+            }
+        }
+        if (& $wantLog 'forwarding') {
+            try {
+                $forwardList = New-Object System.Collections.Generic.List[object]
+                foreach ($mbx in @(Get-RemediationMailboxAccess -UserPrincipalNames @($user))) {
+                    foreach ($fwd in @($mbx.Forwards)) {
+                        if ($fwd -and $fwd.Address) { [void]$forwardList.Add([pscustomobject]@{ Address = [string]$fwd.Address; Field = [string]$fwd.Field }) }
+                    }
+                }
+                $forwards = $forwardList.ToArray()
+                [void]$notes.Add(('Mailbox forwarding: {0} address(es) set on this mailbox.' -f $forwards.Count))
+            } catch {
+                $forwards = $null
+                [void]$notes.Add(('Mailbox forwarding was not pulled: {0}' -f $_.Exception.Message))
+            }
+        }
         if (-not (Get-Command Get-ExchangeMessageTrace -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot 'ExportUtils.psm1'))) {
             Import-Module (Join-Path $PSScriptRoot 'ExportUtils.psm1') -Global -DisableNameChecking -ErrorAction SilentlyContinue
         }
@@ -2314,6 +2575,7 @@ function Get-RemediationBecAudit {
                 if ($traceCmd -and $traceCmd.Parameters.ContainsKey('NoGraph')) { $traceArgs.NoGraph = $true }
                 $rows = Get-ExchangeMessageTrace @traceArgs
                 if ($null -eq $rows) { $rows = @() }
+                $mcpTrace = $rows
                 $large = New-Object System.Collections.Generic.List[object]
                 $blastGroups = @{}
                 foreach ($row in $rows) {
@@ -2405,7 +2667,7 @@ function Get-RemediationBecAudit {
                         EndDate = $end
                         SelectedUsers = @($user)
                         RecordTypes = $recordTypes
-                        IncludeExchangeItemAggregated = $false
+                        IncludeExchangeItemAggregated = ($Command -match '\|MAILACTIVITY\b')
                     }
                     $ualCmd = Get-Command Get-UnifiedAuditLogs -ErrorAction SilentlyContinue
                     if ($ualCmd -and $ualCmd.Parameters.ContainsKey('SearchErrors')) {
@@ -2434,6 +2696,10 @@ function Get-RemediationBecAudit {
                     [void]$notes.Add(('Unified audit failed: {0}' -f $searchErrors[0]))
                 }
                 break
+            }
+            $mcpAudit = $rows
+            if (@($rows).Count -eq 0 -and $searchErrors.Count -eq 0) {
+                [void]$notes.Add(('Unified audit: no rows. {0}' -f (Get-RemediationUalEmptyReason -AuditState $auditState)))
             }
             if ($ualShortened -and $licenseHit.Count -eq 0) {
                 [void]$notes.Add(('Unified audit used {0} days because a longer window was refused by the license. Do not ask for that longer unified audit window again.' -f $ualDays))
@@ -2475,15 +2741,15 @@ function Get-RemediationBecAudit {
                             User      = $item.User
                         })
                     }
-                    if ($takeUal -and (Test-RemediationBecAuditPriority $row) -and $priority.Count -lt 25) {
+                    if ($takeUal -and (Test-RemediationBecAuditPriority $row) -and $priority.Count -lt 40) {
                         [void]$priority.Add($item)
-                    } elseif ($takeUal -and $other.Count -lt 20) {
+                    } elseif ($takeUal -and $other.Count -lt 10) {
                         [void]$other.Add($item)
                     }
                 }
                 foreach ($item in $priority) { if ($ual.Count -lt 40) { [void]$ual.Add($item) } }
                 foreach ($item in $other) { if ($ual.Count -lt 40) { [void]$ual.Add($item) } }
-                if ($rows.Count -gt 40) { [void]$notes.Add('Unified audit was capped at 40 rows, keeping DLP, sharing, download, and mailbox-change events ahead of routine mail activity. Exchange item aggregates were not included.') }
+                if ($rows.Count -gt $ual.Count) { [void]$notes.Add(('Unified audit search returned {0} rows. The review keeps mailbox-change, rule, and sharing events ahead of routine mail ({1} rows shown).' -f @($rows).Count, $ual.Count)) }
                 if ($null -eq $only) {
                     [void]$notes.Add('Also pulled for this mailbox: DLP audit (Exchange, SharePoint, endpoint), SharePoint and OneDrive file and sharing operations, and threat or compliance alerts in unified audit.')
                 }
@@ -2548,6 +2814,13 @@ function Get-RemediationBecAudit {
         }
         $signError = ''
         if ($got.ContainsKey('signins') -and -not $got.signins.Ok) { $signError = [string]$got.signins.Error }
+        if (Test-RemediationSignInNonPremium $signError) {
+            # A shorter window cannot help: the tenant has no Entra ID P1/P2.
+            $signInsNonPremium = $true
+            $got.Remove('signins')
+            $signError = ''
+            [void]$notes.Add('Graph sign-in logs need Entra ID P1/P2; this tenant does not have it. Download the interactive sign-in log from the Entra portal and upload that CSV on this review. Unified audit logs are still downloaded.')
+        }
         $signLicense = Test-RemediationLogLicenseLimit $signError
         $signTimeout = $signError -match 'timed out'
         if ($got.ContainsKey('signins') -and -not $got.signins.Ok -and ($signLicense -or $signTimeout)) {
@@ -2608,7 +2881,7 @@ function Get-RemediationBecAudit {
         if ($got.ContainsKey('signins') -and $got.signins.Ok) { $signPage = $got.signins.Json }
         $signRows = New-Object System.Collections.Generic.List[object]
         if ($signPage) {
-            foreach ($row in @($signPage.value)) { if ($row) { [void]$signRows.Add($row) } }
+            foreach ($row in $signPage.value) { if ($row) { [void]$signRows.Add($row) } }
             # Filtered sign-in queries often return empty pages that still carry a nextLink.
             $signNext = [string]$signPage.'@odata.nextLink'
             $signPages = 1
@@ -2620,7 +2893,7 @@ function Get-RemediationBecAudit {
                     [void]$notes.Add(('Sign-in log paging stopped: {0}' -f $_.Exception.Message))
                     break
                 }
-                foreach ($row in @($more.value)) { if ($row) { [void]$signRows.Add($row) } }
+                foreach ($row in $more.value) { if ($row) { [void]$signRows.Add($row) } }
                 $signNext = [string]$more.'@odata.nextLink'
             }
             if ($signRows.Count -eq 0) {
@@ -2697,6 +2970,8 @@ function Get-RemediationBecAudit {
         if ($signRows.Count -gt 0) {
             [void]$notes.Add(('Sign-ins pulled: {0} interactive, {1} non-interactive in {2} IP/app group(s). Non-interactive sign-ins are token refreshes from apps already signed in.' -f $interactiveTotal, ($signRows.Count - $interactiveTotal), $quietGroups.Count))
         }
+        $mcpSignIns = $signRows
+        $graphSignInCount = $signRows.Count
         $appPage = $null
         if ($got.ContainsKey('apps') -and $got.apps.Ok) { $appPage = $got.apps.Json }
         foreach ($row in @($appPage.value)) {
@@ -2736,6 +3011,20 @@ function Get-RemediationBecAudit {
     if ($null -eq $only) {
         [void]$notes.Add('Not pulled unless a later pass needs them: folder permissions, junk trusted senders, transport rules, org auto-forward, rights on other mailboxes, Teams activity, and Exchange item aggregates.')
     }
+    $mcpCase = ''
+    if ($mcpClient -or $mcpTicket) {
+        try {
+            Import-Module (Join-Path $PSScriptRoot 'McpLogCase.psm1') -Force
+            $sent = Send-McpLogAudit -Client $mcpClient -Ticket $mcpTicket -MessageTrace $mcpTrace -UnifiedAudit $mcpAudit -SignIns $mcpSignIns -UalSignIns $mcpUalSignIns
+            if ($sent.Message) { [void]$notes.Add([string]$sent.Message) }
+            if ($sent.Copied) { $mcpCase = [string]$sent.Case }
+        }
+        catch {
+            $where = ''
+            if ($_.InvocationInfo -and $_.InvocationInfo.ScriptLineNumber) { $where = ' line ' + $_.InvocationInfo.ScriptLineNumber }
+            [void]$notes.Add(('Log MCP copy failed: {0}{1}' -f $_.Exception.Message, $where))
+        }
+    }
     $payload = @{
         Days         = $days
         StartUtc     = $start.ToString('yyyy-MM-ddTHH:mm:ssZ')
@@ -2752,12 +3041,24 @@ function Get-RemediationBecAudit {
         Apps         = $apps
         Blasts       = $blasts
         PullNotes    = $notes
-    } | ConvertTo-Json -Compress -Depth 6
+        McpCase      = $mcpCase
+        UalSignInCount    = $ualSignInCount
+        UalSignIns        = @($ualSignInReview)
+        UalSignInsSearched = $ualSignInsSearched
+        GraphSignInCount  = $graphSignInCount
+        SignInsNonPremium = $signInsNonPremium
+        AuditState   = $auditState
+        TenantChanges = @($tenantChanges.ToArray())
+    }
+    if ($null -ne $inboxRules) { $payload.InboxRules = @($inboxRules) }
+    if ($null -ne $forwards) { $payload.Forwards = @($forwards) }
+    $payload = $payload | ConvertTo-Json -Compress -Depth 6
     return "REMEDIATE_BEC:$payload"
 }
 
 . (Join-Path $PSScriptRoot 'RemediationExtended.ps1')
 
+Export-ModuleMember -Function Select-RemediationUalSignInReviewSet
 Export-ModuleMember -Function Get-GraphContainmentCapabilities, Get-RemediationGraphUser
 Export-ModuleMember -Function Test-RemediationGraphAlreadyGone, Test-RemediationIntuneUnavailable
 Export-ModuleMember -Function Test-RemediationLogLicenseLimit, Get-RemediationShorterLogDays

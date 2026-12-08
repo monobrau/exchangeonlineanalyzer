@@ -381,6 +381,7 @@ function Connect-MgGraphDelegatedAuth {
         [Parameter(Mandatory = $true)]
         [string[]]$Scopes,
         [string]$TenantId,
+        [string]$LoginHint,
         [switch]$PreferDeviceCode,
         [scriptblock]$StatusCallback
     )
@@ -398,7 +399,15 @@ function Connect-MgGraphDelegatedAuth {
         NoWelcome    = $true
         ErrorAction  = 'Stop'
     }
+    # common rejects this scope set with AADSTS70011. organizations, or the known tenant, accepts it.
     if ($TenantId) { $params.TenantId = $TenantId }
+    else { $params.Audience = 'organizations' }
+    if ($LoginHint -and $LoginHint -match '@') {
+        $graphCmd = Get-Command Connect-MgGraph -ErrorAction SilentlyContinue
+        if ($graphCmd -and ($graphCmd.Parameters.Keys -contains 'LoginHint')) {
+            $params.LoginHint = $LoginHint.Trim()
+        }
+    }
 
     $writeStatus = {
         param([string]$Msg)
@@ -445,6 +454,7 @@ function Connect-MgGraphInteractiveIsolated {
         [Parameter(Mandatory = $true)]
         [string[]]$Scopes,
         [string]$TenantId,
+        [string]$LoginHint,
         [switch]$PreferDeviceCode
     )
 
@@ -462,6 +472,7 @@ param(
     [Parameter(Mandatory = $true)][string]$ScopesFile,
     [Parameter(Mandatory = $true)][string]$ResultFile,
     [string]$TenantId,
+    [string]$LoginHint,
     [switch]$PreferDeviceCode
 )
 $ErrorActionPreference = 'Stop'
@@ -487,6 +498,14 @@ try {
         ErrorAction  = 'Stop'
     }
     if ($TenantId) { $params.TenantId = $TenantId }
+    else { $params.Audience = 'organizations' }
+    if ($LoginHint -and $LoginHint -match '@') {
+        $graphCmd = Get-Command Connect-MgGraph -ErrorAction SilentlyContinue
+        if ($graphCmd -and ($graphCmd.Parameters.Keys -contains 'LoginHint')) {
+            $params.LoginHint = $LoginHint.Trim()
+            Write-Host "Graph sign-in account: $($LoginHint.Trim())" -ForegroundColor Cyan
+        }
+    }
     if ($useDevice) {
         Write-Host 'Device code Graph auth: open https://microsoft.com/devicelogin and enter the code below.' -ForegroundColor Yellow
         $params.UseDeviceCode = $true
@@ -562,6 +581,7 @@ if (-not $result.ok) { exit 1 }
         '-ScopesFile', $scopesFile, '-ResultFile', $resultFile
     )
     if ($TenantId) { $argList += @('-TenantId', $TenantId) }
+    if ($LoginHint) { $argList += @('-LoginHint', $LoginHint.Trim()) }
     if ($useDevice) { $argList += '-PreferDeviceCode' }
 
     $onWindows = Test-EOARunningOnWindows

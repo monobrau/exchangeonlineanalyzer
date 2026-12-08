@@ -376,7 +376,10 @@ function Get-MfaCoverageReport {
         try {
             # Directory roles map (for policy role assignment evaluation) - needed for CA policy evaluation
             $roles = @(); $roleIdToName = @{}
-            try { $roles = Get-MgDirectoryRole -All -ErrorAction SilentlyContinue } catch {}
+            try {
+                if (Test-GraphRestBearerToken) { $roles = @(Invoke-GraphRestPaged -Uri 'https://graph.microsoft.com/v1.0/directoryRoles') }
+                else { $roles = @(Get-MgDirectoryRole -All -ErrorAction SilentlyContinue) }
+            } catch {}
             foreach ($r in $roles) { $roleIdToName[$r.Id] = $r.DisplayName }
 
             # If SelectedUsers provided, only query those users (server-side filtering)
@@ -385,7 +388,7 @@ function Get-MfaCoverageReport {
                 foreach ($user in $SelectedUsers) {
                     $upn = if ($user -is [string]) { $user } elseif ($user.UserPrincipalName) { $user.UserPrincipalName } else { continue }
                     try {
-                        $u = Get-MgUser -UserId $upn -Property 'id,displayName,userPrincipalName' -ErrorAction Stop
+                        $u = Get-MgUserCompat -UserId $upn -Property 'id,displayName,userPrincipalName'
                         if ($u) {
                             [void]$userPage.Add($u)
                         }
@@ -432,7 +435,12 @@ function Get-MfaCoverageReport {
                 $userGroups = [System.Collections.ArrayList]::new()
                 $userRoles = [System.Collections.ArrayList]::new()
                 try {
-                    $mem = Get-MgUserMemberOf -UserId $u.Id -All -ErrorAction SilentlyContinue
+                    if (Test-GraphRestBearerToken) {
+                        $memberId = [Uri]::EscapeDataString([string]$u.Id)
+                        $mem = @(Invoke-GraphRestPaged -Uri "https://graph.microsoft.com/v1.0/users/$memberId/memberOf")
+                    } else {
+                        $mem = @(Get-MgUserMemberOf -UserId $u.Id -All -ErrorAction SilentlyContinue)
+                    }
                     foreach ($m in $mem) {
                         if ($m.'@odata.type' -eq '#microsoft.graph.group') { [void]$userGroups.Add($m.Id) }
                         elseif ($m.'@odata.type' -eq '#microsoft.graph.directoryRole') {
@@ -512,7 +520,10 @@ function Get-UserSecurityGroupsReport {
 
         # Directory roles (e.g., Global Administrator)
         $roles = @()
-        try { $roles = Get-MgDirectoryRole -All -ErrorAction SilentlyContinue } catch {}
+        try {
+            if (Test-GraphRestBearerToken) { $roles = @(Invoke-GraphRestPaged -Uri 'https://graph.microsoft.com/v1.0/directoryRoles') }
+            else { $roles = @(Get-MgDirectoryRole -All -ErrorAction SilentlyContinue) }
+        } catch {}
         $roleIdToName = @{}
         foreach ($r in $roles) { $roleIdToName[$r.Id] = $r.DisplayName }
 
@@ -522,7 +533,7 @@ function Get-UserSecurityGroupsReport {
             foreach ($user in $SelectedUsers) {
                 $upn = if ($user -is [string]) { $user } elseif ($user.UserPrincipalName) { $user.UserPrincipalName } else { continue }
                 try {
-                    $u = Get-MgUser -UserId $upn -Property 'id,displayName,userPrincipalName' -ErrorAction Stop
+                    $u = Get-MgUserCompat -UserId $upn -Property 'id,displayName,userPrincipalName'
                     if ($u) { [void]$users.Add($u) }
                 } catch {
                     Write-Warning "User not found: ${upn}: $($_.Exception.Message)"
@@ -536,7 +547,12 @@ function Get-UserSecurityGroupsReport {
         foreach ($u in $users) {
             $groups = @()
             try {
-                $mem = Get-MgUserMemberOf -UserId $u.Id -All -ErrorAction SilentlyContinue
+                if (Test-GraphRestBearerToken) {
+                    $memberId = [Uri]::EscapeDataString([string]$u.Id)
+                    $mem = @(Invoke-GraphRestPaged -Uri "https://graph.microsoft.com/v1.0/users/$memberId/memberOf")
+                } else {
+                    $mem = @(Get-MgUserMemberOf -UserId $u.Id -All -ErrorAction SilentlyContinue)
+                }
                 foreach ($m in $mem) {
                     $name = $null
                     if ($m.'@odata.type' -eq '#microsoft.graph.group') { $name = $m.DisplayName }
@@ -1132,23 +1148,8 @@ function New-SecurityInvestigationReport {
                     if (Get-Command Write-Log -ErrorAction SilentlyContinue) { Write-Log -Message "Exchange runspace: mailbox forwarding done ($($r.MailboxForwarding.Count) mailboxes)" -Level Info -Component ExchangeRS }
                     try { & $writeStatus "Exchange runspace: mailbox forwarding done ($($r.MailboxForwarding.Count) mailboxes)" } catch {}
                 }
-                # Graph runspace cannot reuse this cache — only prefetch Exchange-thread UAL consumers.
-                Invoke-UnifiedAuditLogPrefetchForReport -StartDate $Params.StartDate -EndDate $Params.EndDate -DaysBack $Params.DaysBack -SelectedUsers $Params.SelectedUsers -StatusFile $Params.StatusFile -UseDateRange:($Params.UseDateRange -eq $true) -IncludeUnifiedAuditLogs:($Params.IncludeUnifiedAuditLogs -eq $true) -IncludeExchangeItemAggregated:($Params.IncludeExchangeItemAggregated -eq $true) -UnifiedAuditLogRecordTypes $Params.UnifiedAuditLogRecordTypes -IncludeSharePointOneDriveFileActions:($Params.IncludeSharePointOneDriveFileActions -eq $true) -IncludeAnonymousSharePointSharing:($Params.IncludeAnonymousSharePointSharing -eq $true) -IncludeDLPViolations:($Params.IncludeDLPViolations -eq $true) -IncludeSignInLogs:($Params.IncludeSignInLogs -eq $true)
-                if ($Params.IncludeSignInLogs) {
-                    try {
-                        if (Get-Command Write-Log -ErrorAction SilentlyContinue) { Write-Log -Message "Exchange runspace: collecting sign-in logs from unified audit..." -Level Info -Component ExchangeRS }
-                        try { & $writeStatus "Exchange runspace: collecting sign-in logs from unified audit (preferred)..." } catch {}
-                        $signInReport = @{ SignInLogs = @(); SignInLogsError = $null; SignInLogsCoverageNote = $null }
-                        $null = Add-UnifiedAuditSignInLogsToReport -Report $signInReport -DaysBack $Params.SignInLogsDaysBack -StartDate $Params.StartDate -EndDate $Params.EndDate -SelectedUsers $Params.SelectedUsers -StatusFile $Params.StatusFile
-                        $r.SignInLogs = $signInReport.SignInLogs
-                        $r.SignInLogsCoverageNote = $signInReport.SignInLogsCoverageNote
-                        if (Get-Command Write-Log -ErrorAction SilentlyContinue) { Write-Log -Message "Exchange runspace: sign-in logs done ($($r.SignInLogs.Count) entries)" -Level Info -Component ExchangeRS }
-                        try { & $writeStatus "Exchange runspace: sign-in logs done ($($r.SignInLogs.Count) entries)" } catch {}
-                    } catch {
-                        $r.SignInLogs = @()
-                        $r.SignInLogsError = $_.Exception.Message
-                    }
-                }
+                # Prefetch UAL for Exchange consumers only. Interactive Entra sign-ins come from Graph.
+                Invoke-UnifiedAuditLogPrefetchForReport -StartDate $Params.StartDate -EndDate $Params.EndDate -DaysBack $Params.DaysBack -SelectedUsers $Params.SelectedUsers -StatusFile $Params.StatusFile -UseDateRange:($Params.UseDateRange -eq $true) -IncludeUnifiedAuditLogs:($Params.IncludeUnifiedAuditLogs -eq $true) -IncludeExchangeItemAggregated:($Params.IncludeExchangeItemAggregated -eq $true) -UnifiedAuditLogRecordTypes $Params.UnifiedAuditLogRecordTypes -IncludeSharePointOneDriveFileActions:($Params.IncludeSharePointOneDriveFileActions -eq $true) -IncludeAnonymousSharePointSharing:($Params.IncludeAnonymousSharePointSharing -eq $true) -IncludeDLPViolations:($Params.IncludeDLPViolations -eq $true) -IncludeSignInLogs:$false
                 if ($Params.IncludeUnifiedAuditLogs) {
                     try {
                         if (Get-Command Write-Log -ErrorAction SilentlyContinue) { Write-Log -Message "Exchange runspace: collecting unified audit logs..." -Level Info -Component ExchangeRS }
@@ -1238,7 +1239,24 @@ function New-SecurityInvestigationReport {
                     if (Get-Command Write-Log -ErrorAction SilentlyContinue) { Write-Log -Message "Graph runspace: audit logs done ($($r.AuditLogs.Count) entries)" -Level Info -Component GraphRS }
                     try { & $writeStatus "Graph runspace: audit logs done ($($r.AuditLogs.Count) entries)" } catch {}
                 }
-                # Sign-in logs: preferred on Exchange (UAL). Graph runspace only failbacks after merge.
+                if ($Params.IncludeSignInLogs) {
+                    try {
+                        if (Get-Command Write-Log -ErrorAction SilentlyContinue) { Write-Log -Message "Graph runspace: collecting interactive sign-in logs..." -Level Info -Component GraphRS }
+                        try { & $writeStatus "Graph runspace: collecting interactive Entra sign-in logs..." } catch {}
+                        $signInReport = @{ SignInLogs = @(); SignInLogsError = $null; SignInLogsCoverageNote = $null }
+                        $null = Add-GraphSignInLogsToReport -Report $signInReport -DaysBack $Params.SignInLogsDaysBack -StartDate $Params.StartDate -EndDate $Params.EndDate -SelectedUsers $Params.SelectedUsers -StatusFile $Params.StatusFile
+                        $r.SignInLogs = $signInReport.SignInLogs
+                        $r.SignInLogsError = $signInReport.SignInLogsError
+                        $r.SignInLogsCoverageNote = $signInReport.SignInLogsCoverageNote
+                        $r.SignInLogsLicenseLimited = [bool]$signInReport.SignInLogsLicenseLimited
+                        $r.SignInLogsPortalUrl = $signInReport.SignInLogsPortalUrl
+                        if (Get-Command Write-Log -ErrorAction SilentlyContinue) { Write-Log -Message "Graph runspace: sign-in logs done ($($r.SignInLogs.Count) entries)" -Level Info -Component GraphRS }
+                        try { & $writeStatus "Graph runspace: sign-in logs done ($($r.SignInLogs.Count) entries)" } catch {}
+                    } catch {
+                        $r.SignInLogs = @()
+                        $r.SignInLogsError = $_.Exception.Message
+                    }
+                }
                 if ($Params.IncludeIntuneDevices) {
                     try {
                         $r.IntuneDevices = Get-IntuneDeviceComplianceRecords -SelectedUsers $Params.SelectedUsers -DeviceIds @()
@@ -1304,19 +1322,7 @@ function New-SecurityInvestigationReport {
                 if ($IncludeMailFlowConnectors) { $exchangeResult.MailFlowConnectors = Get-MailFlowConnectors }
                 if ($IncludeMailboxForwarding) { $exchangeResult.MailboxForwarding = Get-MailboxForwardingAndDelegation -SelectedUsers $SelectedUsers -IncludeTenantWideDelegateHunt:$IncludeMailboxForwardingTenantHunt }
                 # Hybrid: Graph collectors run in another runspace — prefetch only Exchange UAL consumers.
-                Invoke-UnifiedAuditLogPrefetchForReport -StartDate $StartDate -EndDate $EndDate -DaysBack $DaysBack -SelectedUsers $SelectedUsers -StatusFile $StatusFile -UseDateRange:$useDateRange -IncludeUnifiedAuditLogs:$IncludeUnifiedAuditLogs -IncludeExchangeItemAggregated:$IncludeExchangeItemAggregated -UnifiedAuditLogRecordTypes $UnifiedAuditLogRecordTypes -IncludeSharePointOneDriveFileActions:$IncludeSharePointOneDriveFileActions -IncludeAnonymousSharePointSharing:$IncludeAnonymousSharePointSharing -IncludeDLPViolations:$IncludeDLPViolations -IncludeSignInLogs:$IncludeSignInLogs
-                if ($IncludeSignInLogs) {
-                    try {
-                        try { & $writeStatus "Exchange (main): collecting sign-in logs from unified audit (preferred)..." } catch {}
-                        $signInReport = @{ SignInLogs = @(); SignInLogsError = $null; SignInLogsCoverageNote = $null }
-                        $null = Add-UnifiedAuditSignInLogsToReport -Report $signInReport -DaysBack $SignInLogsDaysBack -StartDate $StartDate -EndDate $EndDate -SelectedUsers $SelectedUsers -StatusFile $StatusFile
-                        $exchangeResult.SignInLogs = $signInReport.SignInLogs
-                        $exchangeResult.SignInLogsCoverageNote = $signInReport.SignInLogsCoverageNote
-                    } catch {
-                        $exchangeResult.SignInLogs = @()
-                        $exchangeResult.SignInLogsError = $_.Exception.Message
-                    }
-                }
+                Invoke-UnifiedAuditLogPrefetchForReport -StartDate $StartDate -EndDate $EndDate -DaysBack $DaysBack -SelectedUsers $SelectedUsers -StatusFile $StatusFile -UseDateRange:$useDateRange -IncludeUnifiedAuditLogs:$IncludeUnifiedAuditLogs -IncludeExchangeItemAggregated:$IncludeExchangeItemAggregated -UnifiedAuditLogRecordTypes $UnifiedAuditLogRecordTypes -IncludeSharePointOneDriveFileActions:$IncludeSharePointOneDriveFileActions -IncludeAnonymousSharePointSharing:$IncludeAnonymousSharePointSharing -IncludeDLPViolations:$IncludeDLPViolations -IncludeSignInLogs:$false
                 if ($IncludeUnifiedAuditLogs) { try { $exchangeResult.UnifiedAuditLogs = if ($useDateRange -and $StartDate -and $EndDate) { Get-UnifiedAuditLogs -StartDate $StartDate -EndDate $EndDate -SelectedUsers $SelectedUsers -StatusFile $StatusFile -RecordTypes $UnifiedAuditLogRecordTypes -IncludeExchangeItemAggregated:$IncludeExchangeItemAggregated } else { Get-UnifiedAuditLogs -DaysBack $DaysBack -SelectedUsers $SelectedUsers -StatusFile $StatusFile -RecordTypes $UnifiedAuditLogRecordTypes -IncludeExchangeItemAggregated:$IncludeExchangeItemAggregated } } catch { $exchangeResult.UnifiedAuditLogs = @(); $exchangeResult.UnifiedAuditLogsError = $_.Exception.Message } }
                 if ($IncludeSharePointOneDriveFileActions) {
                     try {
@@ -1408,15 +1414,12 @@ function New-SecurityInvestigationReport {
             if (-not $report.SignInLogs) { $report.SignInLogs = @() }
             $haveSignIns = $report.SignInLogs -and $report.SignInLogs.Count -gt 0
             if ($IncludeSignInLogs -and -not $haveSignIns) {
-                if ($graphConnected) {
-                    if ($StatusFile) { Write-ExportStatusLine -StatusFile $StatusFile -Message 'Unified audit returned no sign-in rows. Falling back to Microsoft Graph.' }
-                    Write-Host 'Unified audit returned no sign-in rows. Falling back to Microsoft Graph...' -ForegroundColor Yellow
-                    $null = Add-GraphSignInLogsToReport -Report $report -DaysBack $SignInLogsDaysBack -StartDate $StartDate -EndDate $EndDate -SelectedUsers $SelectedUsers
-                    if ($report.SignInLogsError) {
-                        $report.SignInLogsError = "Unified audit returned no sign-in rows. Graph failback: $($report.SignInLogsError)"
-                    }
+                if ($StatusFile) { Write-ExportStatusLine -StatusFile $StatusFile -Message 'Graph sign-ins empty or missing. Falling back to Exchange unified audit.' }
+                Write-Host 'Graph sign-ins empty or missing. Falling back to Exchange unified audit...' -ForegroundColor Yellow
+                if ($exchangeConnected -and (Add-UnifiedAuditSignInLogsToReport -Report $report -DaysBack $SignInLogsDaysBack -StartDate $StartDate -EndDate $EndDate -SelectedUsers $SelectedUsers -StatusFile $StatusFile)) {
+                    # UAL failback succeeded
                 } elseif (-not $report.SignInLogsError) {
-                    $report.SignInLogsError = 'Unified audit returned no sign-in events, and Microsoft Graph was not available for failback.'
+                    $report.SignInLogsError = 'Microsoft Graph returned no interactive sign-in events, and Exchange unified audit was not available for failback.'
                 }
             }
             if (-not $report.IntuneDevices) { $report.IntuneDevices = @() }
@@ -2108,7 +2111,14 @@ function New-SecurityInvestigationReport {
         try {
             $csv = Join-Path $report.OutputFolder "MessageTrace$ticketSuffix.csv"
             $json = Join-Path $report.OutputFolder "MessageTrace$ticketSuffix.json"
-            if ($report.MessageTrace -and $report.MessageTrace.Count -gt 0) {
+            if (Test-EoaMessageTraceSpillResult $report.MessageTrace) {
+                $spill = [string]$report.MessageTrace.SpillPath
+                if (Test-Path -LiteralPath $spill) {
+                    Move-Item -LiteralPath $spill -Destination $csv -Force
+                    $report.FilePaths.MessageTraceCsv = $csv
+                    $report.MessageTrace = New-EoaMessageTraceSpillResult -Count ([int]$report.MessageTrace.Count) -SpillPath $csv
+                }
+            } elseif ($report.MessageTrace -and $report.MessageTrace.Count -gt 0) {
                 try { $report.MessageTrace | Export-Csv -Path $csv -NoTypeInformation -Encoding UTF8; $report.FilePaths.MessageTraceCsv = $csv }
                 catch { $report.MessageTrace | ConvertTo-Json -Depth 8 | Out-File -FilePath $json -Encoding utf8; $report.FilePaths.MessageTraceJson = $json }
             }
@@ -2239,6 +2249,22 @@ If you expected data:
                 $infoMsg | Out-File -FilePath $infoFile -Encoding utf8
                 $report.FilePaths.SignInLogsInfo = $infoFile
                 Write-Host "Sign-in logs: no rows exported (see SignInLogs${ticketSuffix}_NoResults.txt)" -ForegroundColor Yellow
+            }
+            if ($report.SignInLogsLicenseLimited) {
+                $portal = if ($report.SignInLogsPortalUrl) { [string]$report.SignInLogsPortalUrl } else { 'https://entra.microsoft.com/#view/Microsoft_AAD_IAM/ActiveDirectoryMenuBlade/~/SignIns' }
+                $licenseFile = Join-Path $report.OutputFolder "SignInLogs${ticketSuffix}_LicenseLimited.txt"
+                @"
+This tenant is not licensed for a full Microsoft Graph interactive sign-in export.
+Entra ID P1 or P2 is required for auditLogs/signIns. A Global Administrator sign-in does not bypass that.
+
+Any SignInLogs CSV in this pack is the Exchange unified-audit failback (thinner: no conditional access, risk, or device compliance).
+
+Download the interactive sign-in log from the Entra portal and add that file to this pack:
+$portal
+
+Entra admin center → Identity → Monitoring & health → Sign-in logs → Download.
+"@ | Out-File -FilePath $licenseFile -Encoding utf8
+                $report.FilePaths.SignInLogsLicenseLimited = $licenseFile
             }
 
             # Intune Device Records export
@@ -2829,6 +2855,19 @@ Note: Security incidents require SecurityIncident.Read.All permission and Micros
         } catch { $exportError = $_ }
 
         Write-Host "Primary CSV export phase complete." -ForegroundColor Gray
+        try {
+            $mcpMod = Join-Path $PSScriptRoot 'McpLogCase.psm1'
+            if (Test-Path -LiteralPath $mcpMod) {
+                Import-Module $mcpMod -Force
+                $ticketText = ''
+                if ($report.TicketNumbers) { $ticketText = (@($report.TicketNumbers) -join ' ') }
+                $sent = Send-McpLogDirectory -Folder ([string]$report.OutputFolder) -Client ([string]$report.Company) -Ticket $ticketText
+                if ($sent.Message) { Write-Host $sent.Message -ForegroundColor Cyan }
+            }
+        }
+        catch {
+            Write-Warning "Log MCP copy failed: $($_.Exception.Message)"
+        }
 
         # Safety net: when sign-in logs were requested, ensure at least one sign-in artifact exists.
         # This prevents silent "no file" outcomes if an unexpected export-phase exception skips that section.
@@ -3033,6 +3072,56 @@ function ConvertTo-EoaMessageTraceRow {
         MessageId         = $messageId
         MessageTraceId    = $traceId
     }
+}
+
+function New-EoaMessageTraceSpillPath {
+    $dir = Join-Path ([IO.Path]::GetTempPath()) 'EOA_MessageTraceSpill'
+    if (-not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
+    return (Join-Path $dir ("MessageTrace_{0}.csv" -f [guid]::NewGuid().ToString('N')))
+}
+
+function Write-EoaMessageTraceSpillRows {
+    # Append slim rows to a spill CSV so multi-week tenant pulls do not keep every EXO
+    # object in memory (Linux lab boxes OOM/swap-thrash around a few hundred thousand rows).
+    param(
+        $Rows,
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][ref]$WroteHeader
+    )
+    $slim = New-Object System.Collections.Generic.List[object]
+    foreach ($row in @($Rows)) {
+        $mapped = ConvertTo-EoaMessageTraceRow $row
+        if ($mapped) { [void]$slim.Add($mapped) }
+    }
+    if ($slim.Count -eq 0) { return 0 }
+    if (-not $WroteHeader.Value -or -not (Test-Path -LiteralPath $Path)) {
+        $slim | Export-Csv -LiteralPath $Path -NoTypeInformation -Encoding UTF8
+        $WroteHeader.Value = $true
+    } else {
+        $slim | ConvertTo-Csv -NoTypeInformation | Select-Object -Skip 1 | Add-Content -LiteralPath $Path -Encoding UTF8
+    }
+    return $slim.Count
+}
+
+function New-EoaMessageTraceSpillResult {
+    param(
+        [Parameter(Mandatory = $true)][int]$Count,
+        [Parameter(Mandatory = $true)][string]$SpillPath
+    )
+    return [pscustomobject]@{
+        PSTypeName = 'EOA.MessageTraceSpill'
+        Count      = $Count
+        SpillPath  = $SpillPath
+    }
+}
+
+function Test-EoaMessageTraceSpillResult {
+    param($Value)
+    if ($null -eq $Value) { return $false }
+    $prop = $Value.PSObject.Properties['SpillPath']
+    return ($null -ne $prop -and -not [string]::IsNullOrWhiteSpace([string]$prop.Value))
 }
 
 function Invoke-GraphMessageTraceQuery {
@@ -4366,6 +4455,14 @@ function Get-ExchangeMessageTrace {
             $truncatedDays = [System.Collections.Generic.List[string]]::new()
             $stopReason = ''
             $staleRetryUsed = $false
+            # Tenant-wide pulls can exceed hundreds of thousands of rows. Spill each day to
+            # CSV instead of retaining every EXO object until the end of the window.
+            $spillPath = New-EoaMessageTraceSpillPath
+            $spillHeaderWritten = $false
+            $spillCount = 0
+            $spillMsg = "Message trace: streaming rows to spill file (keeps memory flat on long pulls): $spillPath"
+            Write-Host $spillMsg -ForegroundColor Cyan
+            Write-ExportStatusLine -StatusFile $StatusFile -Message $spillMsg
             for ($d = 0; $d -lt $daysToIterateAll; $d++) {
                 $winStart = $start.AddDays($d)
                 $winEnd   = if ($d -eq $daysToIterateAll - 1) { $end } else { $winStart.AddDays(1) }
@@ -4380,9 +4477,11 @@ function Get-ExchangeMessageTrace {
                 try {
                     if ($hasV2) {
                         $page = Invoke-EoaMessageTraceV2Paged -V2Command $v2Cmd -WinStart $winStart -WinEnd $winEnd -Status $statusValues -Label $dayLabel -StatusFile $StatusFile
-                        if ($page.Rows -and $page.Rows.Count -gt 0) { [void]$results.AddRange(@($page.Rows)) }
+                        if ($page.Rows -and $page.Rows.Count -gt 0) {
+                            $spillCount += Write-EoaMessageTraceSpillRows -Rows $page.Rows -Path $spillPath -WroteHeader ([ref]$spillHeaderWritten)
+                        }
                         if ($page.Incomplete) { [void]$truncatedDays.Add($dayLabel) }
-                        $dayStatus = "Message trace: day $($d + 1) of $daysToIterateAll ($dayLabel), $($page.RoundCount) rounds, $($results.Count) rows..."
+                        $dayStatus = "Message trace: day $($d + 1) of $daysToIterateAll ($dayLabel), $($page.RoundCount) rounds, $spillCount rows..."
                         Write-ExportStatusLine -StatusFile $StatusFile -Message $dayStatus
                         if ($d -eq 0 -or $d -eq ($daysToIterateAll - 1) -or ($d % 10) -eq 0) {
                             Write-Host $dayStatus -ForegroundColor Gray
@@ -4390,7 +4489,9 @@ function Get-ExchangeMessageTrace {
                     } else {
                         if ($traceCallCount -gt 0 -and ($traceCallCount % 9) -eq 0) { Start-Sleep -Seconds 7 }; $traceCallCount++
                         $batch = Invoke-EoaLegacyMessageTracePaged -StatusFile $StatusFile -Label $dayLabel -Filter (@{ StartDate = $winStart; EndDate = $winEnd } + $(if ($statusFilter) { @{ Status = $statusFilter } } else { @{} }))
-                        if ($batch) { [void]$results.AddRange(@($batch)) }
+                        if ($batch) {
+                            $spillCount += Write-EoaMessageTraceSpillRows -Rows $batch -Path $spillPath -WroteHeader ([ref]$spillHeaderWritten)
+                        }
                     }
                 } catch {
                     $errText = [string]$_.Exception.Message
@@ -4433,17 +4534,22 @@ function Get-ExchangeMessageTrace {
                     }
                 }
             }
-            $syncCount = $results.Count
+            $syncCount = $spillCount
+            $histList = New-Object System.Collections.Generic.List[object]
             if ($statusValues.Count -eq 0) {
-                Add-EoaHistoricalMessageTraceRows -Results $results -RequestedStart $requestedStart -ReachableStart $start -EndDate $end -SelectedUsers $SelectedUsers -StatusFile $StatusFile -UnreachableDays $unreachableDays
+                Add-EoaHistoricalMessageTraceRows -Results $histList -RequestedStart $requestedStart -ReachableStart $start -EndDate $end -SelectedUsers $SelectedUsers -StatusFile $StatusFile -UnreachableDays $unreachableDays
             } else {
                 Write-ExportStatusLine -StatusFile $StatusFile -Message 'Message trace: skipping historical search because a Status filter is set (historical reports are unfiltered).'
             }
-            Write-EoaMessageTraceCoverage -EntryCount $syncCount -DaysRequested $daysToIterateAll -MissingDays $missingDays -TruncatedDays $truncatedDays -StopReason $stopReason -StatusFile $StatusFile -UnreachableDays $unreachableDays -UnreachableReason $unreachableReason
-            if ($results.Count -gt $syncCount) {
-                Write-ExportStatusLine -StatusFile $StatusFile -Message "Message trace total with historical rows: $($results.Count) entries."
+            if ($histList.Count -gt 0) {
+                $spillCount += Write-EoaMessageTraceSpillRows -Rows $histList -Path $spillPath -WroteHeader ([ref]$spillHeaderWritten)
+                Write-ExportStatusLine -StatusFile $StatusFile -Message "Message trace total with historical rows: $spillCount entries."
             }
-            return [System.Collections.ArrayList]$results
+            Write-EoaMessageTraceCoverage -EntryCount $syncCount -DaysRequested $daysToIterateAll -MissingDays $missingDays -TruncatedDays $truncatedDays -StopReason $stopReason -StatusFile $StatusFile -UnreachableDays $unreachableDays -UnreachableReason $unreachableReason
+            if ($spillCount -le 0 -or -not (Test-Path -LiteralPath $spillPath)) {
+                return [System.Collections.ArrayList]@()
+            }
+            return (New-EoaMessageTraceSpillResult -Count $spillCount -SpillPath $spillPath)
         }
 
         Write-ExportStatusLine -StatusFile $StatusFile -Message "Message trace collected: $($results.Count) entries"
@@ -5911,13 +6017,33 @@ function Add-UnifiedAuditSignInLogsToReport {
     return $false
 }
 
+function Write-SignInLicenseLimitedNotice {
+    param(
+        $Report,
+        [string]$StatusFile = $null,
+        [string]$Detail = ''
+    )
+    $portal = 'https://entra.microsoft.com/#view/Microsoft_AAD_IAM/ActiveDirectoryMenuBlade/~/SignIns'
+    $Report.SignInLogsLicenseLimited = $true
+    $Report.SignInLogsPortalUrl = $portal
+    $notice = "SIGNIN_LICENSE_LIMITED: This tenant is not licensed for a full Microsoft Graph interactive sign-in export (Entra ID P1 or P2). Download sign-in logs from the Entra portal and add them to this pack: $portal"
+    if ($Detail) { $notice = "$notice Detail: $Detail" }
+    Write-Warning $notice
+    if ($StatusFile) { Write-ExportStatusLine -StatusFile $StatusFile -Message $notice }
+    if (-not $Report.SignInLogsCoverageNote -or $Report.SignInLogsCoverageNote -notmatch 'Entra portal') {
+        $prefix = if ($Report.SignInLogsCoverageNote) { "$($Report.SignInLogsCoverageNote) " } else { '' }
+        $Report.SignInLogsCoverageNote = "${prefix}Graph interactive sign-ins are unavailable on this license. Download them from the Entra portal ($portal) to supplement this pack."
+    }
+}
+
 function Add-GraphSignInLogsToReport {
     param(
         $Report,
         [int]$DaysBack = 7,
         [DateTime]$StartDate = [DateTime]::MinValue,
         [DateTime]$EndDate = [DateTime]::MinValue,
-        [array]$SelectedUsers = @()
+        [array]$SelectedUsers = @(),
+        [string]$StatusFile = $null
     )
     $useDateRange = $StartDate -and $EndDate -and $StartDate -ne [DateTime]::MinValue -and $EndDate -ne [DateTime]::MinValue -and $EndDate -ge $StartDate
     try {
@@ -5937,6 +6063,7 @@ function Add-GraphSignInLogsToReport {
         if (Test-SignInLogLicenseBlock $signInDetail) {
             $Report.SignInLogs = @()
             $Report.SignInLogsError = 'Sign-in logs are not included in this tenant license (Graph).'
+            Write-SignInLicenseLimitedNotice -Report $Report -StatusFile $StatusFile -Detail $signInDetail
         } elseif ($signInDetail -like '*insufficient privileges*' -or $signInDetail -like '*permission*' -or $signInDetail -like '*access denied*' -or $signInDetail -like '*Forbidden*' -or $signInDetail -like '*AuditLog.Read.All*') {
             $Report.SignInLogs = @()
             $Report.SignInLogsError = 'Permission denied - requires AuditLog.Read.All'
@@ -5951,7 +6078,8 @@ function Add-GraphSignInLogsToReport {
 function Add-SignInLogsToReport {
     <#
     .SYNOPSIS
-        Collect sign-in rows: Exchange unified audit first, Microsoft Graph failback.
+        Collect interactive Entra sign-in rows: Microsoft Graph first (portal-equivalent),
+        Exchange unified audit failback when Graph is empty or unavailable.
     #>
     param(
         $Report,
@@ -5968,42 +6096,50 @@ function Add-SignInLogsToReport {
     $Report.SignInLogsError = $null
     $Report.SignInLogsCoverageNote = $null
 
-    $ualTried = $false
-    if ($ExchangeAvailable -and (Get-Command Search-UnifiedAuditLog -ErrorAction SilentlyContinue)) {
-        $ualTried = $true
-        $msg = 'Collecting sign-in logs from Exchange unified audit (preferred)...'
+    $graphTried = $false
+    if ($GraphAvailable) {
+        $graphTried = $true
+        $msg = 'Collecting interactive Entra sign-in logs from Microsoft Graph...'
         Write-Host $msg -ForegroundColor Cyan
         if ($StatusFile) { Write-ExportStatusLine -StatusFile $StatusFile -Message $msg }
         if ($ProgressCallback) { try { & $ProgressCallback $msg } catch {} }
-        if (Add-UnifiedAuditSignInLogsToReport -Report $Report -DaysBack $DaysBack -StartDate $StartDate -EndDate $EndDate -SelectedUsers $SelectedUsers -StatusFile $StatusFile) {
+        if (Add-GraphSignInLogsToReport -Report $Report -DaysBack $DaysBack -StartDate $StartDate -EndDate $EndDate -SelectedUsers $SelectedUsers -StatusFile $StatusFile) {
             return
         }
-        Write-Host 'Unified audit returned no sign-in rows. Falling back to Microsoft Graph...' -ForegroundColor Yellow
-        if ($StatusFile) { Write-ExportStatusLine -StatusFile $StatusFile -Message 'Unified audit returned no sign-in rows. Falling back to Microsoft Graph.' }
+        Write-Host 'Graph returned no interactive sign-in rows. Falling back to Exchange unified audit...' -ForegroundColor Yellow
+        if ($StatusFile) { Write-ExportStatusLine -StatusFile $StatusFile -Message 'Graph returned no interactive sign-in rows. Falling back to Exchange unified audit.' }
     }
 
-    if ($GraphAvailable) {
-        $msg = if ($ualTried) {
-            'Collecting sign-in logs from Microsoft Graph (failback)...'
+    if ($ExchangeAvailable -and (Get-Command Search-UnifiedAuditLog -ErrorAction SilentlyContinue)) {
+        $msg = if ($graphTried) {
+            'Collecting sign-in logs from Exchange unified audit (failback)...'
         } else {
-            'Collecting sign-in logs from Microsoft Graph (Exchange unified audit unavailable)...'
+            'Collecting sign-in logs from Exchange unified audit (Microsoft Graph unavailable)...'
         }
         Write-Host $msg -ForegroundColor Cyan
         if ($StatusFile) { Write-ExportStatusLine -StatusFile $StatusFile -Message $msg }
         if ($ProgressCallback) { try { & $ProgressCallback $msg } catch {} }
-        $null = Add-GraphSignInLogsToReport -Report $Report -DaysBack $DaysBack -StartDate $StartDate -EndDate $EndDate -SelectedUsers $SelectedUsers
-        if ($Report.SignInLogsError -and $ualTried) {
-            $Report.SignInLogsError = "Unified audit returned no sign-in rows. Graph failback: $($Report.SignInLogsError)"
+        $graphError = $Report.SignInLogsError
+        if (Add-UnifiedAuditSignInLogsToReport -Report $Report -DaysBack $DaysBack -StartDate $StartDate -EndDate $EndDate -SelectedUsers $SelectedUsers -StatusFile $StatusFile) {
+            if ($Report.SignInLogsLicenseLimited) {
+                Write-SignInLicenseLimitedNotice -Report $Report -StatusFile $StatusFile -Detail $graphError
+            } elseif ($graphTried -and $graphError) {
+                $Report.SignInLogsCoverageNote = "UAL failback after Graph: $graphError. $($Report.SignInLogsCoverageNote)"
+            }
+            return
+        }
+        if ($graphTried -and $graphError) {
+            $Report.SignInLogsError = "Graph returned no interactive sign-in rows ($graphError). Unified audit also returned none."
         }
         return
     }
 
     if (-not $ExchangeAvailable -and -not $GraphAvailable) {
-        $Report.SignInLogsError = 'Sign-in logs require Exchange Online (unified audit) or Microsoft Graph.'
-    } elseif ($ualTried) {
-        $Report.SignInLogsError = 'Unified audit returned no sign-in events, and Microsoft Graph was not available for failback.'
+        $Report.SignInLogsError = 'Sign-in logs require Microsoft Graph (preferred) or Exchange Online unified audit.'
+    } elseif ($graphTried) {
+        $Report.SignInLogsError = 'Microsoft Graph returned no interactive sign-in events, and Exchange unified audit was not available for failback.'
     } else {
-        $Report.SignInLogsError = 'Exchange unified audit is not available for sign-in collection, and Microsoft Graph was not available for failback.'
+        $Report.SignInLogsError = 'Microsoft Graph is not available for interactive sign-in collection, and Exchange unified audit was not available for failback.'
     }
 }
 
@@ -6040,14 +6176,14 @@ function Get-GraphSignInLogs {
         }
         
         $allLogs = New-Object System.Collections.ArrayList
-        # Closed Start-End window
-        $filter = "createdDateTime ge $startIso and createdDateTime le $endIso"
+        # Closed Start-End window. Explicit interactive filter matches Entra portal "Interactive user sign-ins".
+        $filter = "createdDateTime ge $startIso and createdDateTime le $endIso and isInteractive eq true"
         
         # If specific users are selected, filter by user IDs (per-user mode)
         # If no users selected, collect all sign-in logs (all-users mode)
         $userIdToUpn = @{}
         if ($SelectedUsers -and $SelectedUsers.Count -gt 0) {
-            Write-Host "  Per-user mode: Filtering sign-in logs for $($SelectedUsers.Count) selected user(s)..." -ForegroundColor Cyan
+            Write-Host "  Per-user mode: Filtering interactive sign-in logs for $($SelectedUsers.Count) selected user(s)..." -ForegroundColor Cyan
             
             $userIds = @()
             foreach ($u in $SelectedUsers) {
@@ -6070,22 +6206,22 @@ function Get-GraphSignInLogs {
                 $userIdFilters = $userIds | ForEach-Object { "userId eq '$_'" }
                 $userFilter = "(" + ($userIdFilters -join " or ") + ")"
                 $filter = "$filter and $userFilter"
-                Write-Host "  Server-side filtering: Querying sign-in logs for $($userIds.Count) user ID(s)..." -ForegroundColor Cyan
+                Write-Host "  Server-side filtering: Querying interactive sign-in logs for $($userIds.Count) user ID(s)..." -ForegroundColor Cyan
             } else {
                 Write-Warning "  No valid user IDs found for selected users. Falling back to all-users mode."
             }
         } else {
-            Write-Host "  All-users mode: Collecting sign-in logs for ALL users in the organization..." -ForegroundColor Cyan
+            Write-Host "  All-users mode: Collecting interactive Entra sign-in logs for ALL users..." -ForegroundColor Cyan
         }
         
-        Write-Host "  Querying Microsoft Graph API for sign-in logs..." -ForegroundColor Cyan
+        Write-Host "  Querying Microsoft Graph API for interactive sign-in logs..." -ForegroundColor Cyan
         
         try {
             $signIns = @()
             if (Test-GraphRestBearerToken) {
                 $uri = 'https://graph.microsoft.com/v1.0/auditLogs/signIns?$filter=' + [Uri]::EscapeDataString($filter) + '&$top=999'
                 $signIns = Invoke-GraphRestPaged -Uri $uri -Headers @{ ConsistencyLevel = 'eventual' }
-                Write-Host "  Retrieved $($signIns.Count) sign-in log entries (Graph REST)" -ForegroundColor Green
+                Write-Host "  Retrieved $($signIns.Count) interactive sign-in log entries (Graph REST)" -ForegroundColor Green
             } else {
             # Attempt to retrieve sign-in logs
             # appliedConditionalAccessPolicies should be included by default with AuditLog.Read.All permission
@@ -6309,15 +6445,13 @@ function Get-GraphSignInLogs {
                         # Extract Authentication Details
                         $authenticationDetailsJSON = $null
                         $authMethods = [System.Collections.ArrayList]::new()
-                        if ($signIn.AuthenticationDetails -and $signIn.AuthenticationDetails.Count -gt 0) {
+                        $authDetailsObj = if ($signIn.AuthenticationDetails) { $signIn.AuthenticationDetails } elseif ($signIn.authenticationDetails) { $signIn.authenticationDetails } else { $null }
+                        if ($authDetailsObj -and @($authDetailsObj).Count -gt 0) {
                             try {
-                                $authenticationDetailsJSON = $signIn.AuthenticationDetails | ConvertTo-Json -Depth 10 -Compress
-                                foreach ($authDetail in $signIn.AuthenticationDetails) {
-                                    if ($authDetail.AuthenticationMethod) {
-                                        [void]$authMethods.Add($authDetail.AuthenticationMethod)
-                                    } elseif ($authDetail.AuthenticationMethodDetail) {
-                                        [void]$authMethods.Add($authDetail.AuthenticationMethodDetail)
-                                    }
+                                $authenticationDetailsJSON = $authDetailsObj | ConvertTo-Json -Depth 10 -Compress
+                                foreach ($authDetail in @($authDetailsObj)) {
+                                    $method = if ($authDetail.AuthenticationMethod) { $authDetail.AuthenticationMethod } elseif ($authDetail.authenticationMethod) { $authDetail.authenticationMethod } elseif ($authDetail.AuthenticationMethodDetail) { $authDetail.AuthenticationMethodDetail } elseif ($authDetail.authenticationMethodDetail) { $authDetail.authenticationMethodDetail } else { $null }
+                                    if ($method) { [void]$authMethods.Add($method) }
                                 }
                             } catch {
                                 $authenticationDetailsJSON = "Error serializing AuthenticationDetails"
@@ -6343,21 +6477,40 @@ function Get-GraphSignInLogs {
                             $resolvedSignInUpn = $signInUpnCache[$signIn.UserId]
                         }
 
+                        $siProp = {
+                            param($obj, [string[]]$names)
+                            foreach ($n in $names) {
+                                $p = $obj.PSObject.Properties[$n]
+                                if ($p -and $null -ne $p.Value -and -not [string]::IsNullOrWhiteSpace([string]$p.Value)) { return $p.Value }
+                            }
+                            return $null
+                        }
+                        $locObj = if ($signIn.Location) { $signIn.Location } elseif ($signIn.location) { $signIn.location } else { $null }
                         $logEntry = [PSCustomObject]@{
-                            CreatedDateTime = $signIn.CreatedDateTime
+                            CreatedDateTime = & $siProp $signIn @('CreatedDateTime', 'createdDateTime')
                             UserPrincipalName = $resolvedSignInUpn
-                            UserId = $signIn.UserId
-                            AppDisplayName = $signIn.AppDisplayName
-                            ClientAppUsed = $signIn.ClientAppUsed
-                            IPAddress = $signIn.IpAddress
-                            Location = if ($signIn.Location) {
+                            UserId = & $siProp $signIn @('UserId', 'userId')
+                            AppDisplayName = & $siProp $signIn @('AppDisplayName', 'appDisplayName')
+                            AppId = & $siProp $signIn @('AppId', 'appId')
+                            ClientAppUsed = & $siProp $signIn @('ClientAppUsed', 'clientAppUsed')
+                            IPAddress = & $siProp $signIn @('IpAddress', 'ipAddress', 'IPAddress')
+                            CorrelationId = & $siProp $signIn @('CorrelationId', 'correlationId')
+                            RequestId = & $siProp $signIn @('Id', 'id')
+                            IsInteractive = $(
+                                $iv = & $siProp $signIn @('IsInteractive', 'isInteractive')
+                                if ($null -eq $iv -or [string]::IsNullOrWhiteSpace([string]$iv)) { $true } else { [bool]$iv }
+                            )
+                            Location = if ($locObj) {
                                 $locParts = [System.Collections.ArrayList]::new()
-                                if ($signIn.Location.City) { [void]$locParts.Add($signIn.Location.City) }
-                                if ($signIn.Location.State) { [void]$locParts.Add($signIn.Location.State) }
-                                if ($signIn.Location.CountryOrRegion) { [void]$locParts.Add($signIn.Location.CountryOrRegion) }
+                                $city = & $siProp $locObj @('City', 'city')
+                                $state = & $siProp $locObj @('State', 'state')
+                                $country = & $siProp $locObj @('CountryOrRegion', 'countryOrRegion')
+                                if ($city) { [void]$locParts.Add($city) }
+                                if ($state) { [void]$locParts.Add($state) }
+                                if ($country) { [void]$locParts.Add($country) }
                                 if ($locParts.Count -gt 0) { $locParts -join ", " } else { "Unknown" }
                             } else { "Unknown" }
-                            CountryOrRegion = if ($signIn.Location) { $signIn.Location.CountryOrRegion } else { $null }
+                            CountryOrRegion = if ($locObj) { & $siProp $locObj @('CountryOrRegion', 'countryOrRegion') } else { $null }
                             ResultStatusCode = $resultStatusCode
                             ResultStatus = $resultStatus
                             Status = $resultStatus  # Keep for backward compatibility
@@ -6366,18 +6519,21 @@ function Get-GraphSignInLogs {
                             DeviceIsCompliant = $deviceIsCompliant
                             DeviceIsManaged = $deviceIsManaged
                             DeviceDetail = $deviceDetailSummary
-                            ConditionalAccessStatus = if ($signIn.ConditionalAccessStatus) { $signIn.ConditionalAccessStatus } else { "Not Applied" }
+                            ConditionalAccessStatus = $(
+                                $cas = & $siProp $signIn @('ConditionalAccessStatus', 'conditionalAccessStatus')
+                                if ($cas) { $cas } else { "Not Applied" }
+                            )
                             ConditionalAccessPoliciesJSON = $conditionalAccessPoliciesJSON
                             CAPolicyNames = $caPolicyNames -join "; "
                             CAPolicyResults = $caPolicyResults -join "; "
                             CAPolicyDetails = $caPolicyDetails -join "; "
                             AuthenticationDetailsJSON = $authenticationDetailsJSON
                             AuthMethods = $authMethods -join "; "
-                            RiskLevelAggregated = $signIn.RiskLevelAggregated
-                            RiskLevelDuringSignIn = $signIn.RiskLevelDuringSignIn
-                            RiskState = $signIn.RiskState
-                            ResourceDisplayName = $signIn.ResourceDisplayName
-                            ResourceId = $signIn.ResourceId
+                            RiskLevelAggregated = & $siProp $signIn @('RiskLevelAggregated', 'riskLevelAggregated')
+                            RiskLevelDuringSignIn = & $siProp $signIn @('RiskLevelDuringSignIn', 'riskLevelDuringSignIn')
+                            RiskState = & $siProp $signIn @('RiskState', 'riskState')
+                            ResourceDisplayName = & $siProp $signIn @('ResourceDisplayName', 'resourceDisplayName')
+                            ResourceId = & $siProp $signIn @('ResourceId', 'resourceId')
                         }
                         [void]$allLogs.Add($logEntry)
                     } catch {

@@ -369,6 +369,16 @@ function Read-BulkWorkerReportSelectionsFromFile {
                 Write-Host "==========================================" -ForegroundColor Yellow
                 Write-Status "Graph authentication command received"
                 Write-CommandResponse "GRAPH_AUTH_STARTED"
+
+                $keeperUpn = $null
+                if ($command -match '\|KEEPER_UPN:([^|]+)') {
+                    $keeperCandidate = $Matches[1].Trim()
+                    if ($keeperCandidate -match '^[^@\s]+@[^@\s]+\.[^@\s]+$') {
+                        $keeperUpn = $keeperCandidate
+                        Write-Host "Keeper sign-in account: $keeperUpn" -ForegroundColor Cyan
+                        Write-Status "Keeper sign-in account: $keeperUpn"
+                    }
+                }
                 
                 # Clear any existing sessions and token caches
                 # NOTE: Each tenant runs in its own isolated PowerShell process, so disconnecting only affects
@@ -669,6 +679,7 @@ function Read-BulkWorkerReportSelectionsFromFile {
                         $isoArgs = @{ Scopes = $scopes }
                         if ($graphAuthExplicitTenantId) { $isoArgs.TenantId = $graphAuthExplicitTenantId }
                         if (-not $onWindowsHost) { $isoArgs.PreferDeviceCode = $true }
+                        if ($keeperUpn) { $isoArgs.LoginHint = $keeperUpn }
                         $iso = Connect-MgGraphInteractiveIsolated @isoArgs
                         $usedIsolated = $true
                         $graphAuthenticated = $true
@@ -699,6 +710,7 @@ function Read-BulkWorkerReportSelectionsFromFile {
                                 StatusCallback   = $statusCb
                             }
                             if ($graphAuthExplicitTenantId) { $delegatedArgs.TenantId = $graphAuthExplicitTenantId }
+                            if ($keeperUpn) { $delegatedArgs.LoginHint = $keeperUpn }
                             Connect-MgGraphDelegatedAuth @delegatedArgs
                         } else {
                             $connectParams = @{
@@ -710,6 +722,10 @@ function Read-BulkWorkerReportSelectionsFromFile {
                             if ($graphAuthExplicitTenantId) { $connectParams.TenantId = $graphAuthExplicitTenantId }
                             else { $connectParams.Audience = 'organizations' }
                             if ($preferDevice) { $connectParams.UseDeviceCode = $true }
+                            if ($keeperUpn) {
+                                $graphCmd = Get-Command Connect-MgGraph -ErrorAction SilentlyContinue
+                                if ($graphCmd -and $graphCmd.Parameters.ContainsKey('LoginHint')) { $connectParams.LoginHint = $keeperUpn }
+                            }
                             Connect-MgGraph @connectParams
                         }
                         $mgContext = Get-MgContext -ErrorAction Stop
@@ -778,6 +794,7 @@ function Read-BulkWorkerReportSelectionsFromFile {
                             $isoParams = @{ Scopes = $scopes }
                             if ($graphAuthExplicitTenantId) { $isoParams.TenantId = $graphAuthExplicitTenantId }
                             if (-not $onWindowsHost) { $isoParams.PreferDeviceCode = $true }
+                            if ($keeperUpn) { $isoParams.LoginHint = $keeperUpn }
                             $iso = Connect-MgGraphInteractiveIsolated @isoParams
                             $graphAuthenticated = $true
                             $script:graphTokenFromWCM = [string]$iso.token
@@ -850,12 +867,22 @@ function Read-BulkWorkerReportSelectionsFromFile {
                 Write-Host ""
                 
                 
-            } elseif ($command -eq "EXCHANGE_AUTH") {
+            } elseif ($command -eq "EXCHANGE_AUTH" -or $command -like "EXCHANGE_AUTH|*") {
                 Write-Host "==========================================" -ForegroundColor Yellow
                 Write-Host "EXCHANGE ONLINE AUTHENTICATION COMMAND RECEIVED" -ForegroundColor Yellow
                 Write-Host "==========================================" -ForegroundColor Yellow
                 Write-Status "Exchange Online authentication command received"
                 Write-CommandResponse "EXCHANGE_AUTH_STARTED"
+
+                $keeperUpn = $null
+                if ($command -match '\|KEEPER_UPN:([^|]+)') {
+                    $keeperCandidate = $Matches[1].Trim()
+                    if ($keeperCandidate -match '^[^@\s]+@[^@\s]+\.[^@\s]+$') {
+                        $keeperUpn = $keeperCandidate
+                        Write-Host "Keeper sign-in account: $keeperUpn" -ForegroundColor Cyan
+                        Write-Status "Keeper sign-in account: $keeperUpn"
+                    }
+                }
                 
                 # Disconnect any existing Exchange session to ensure fresh authentication per tenant
                 Disconnect-ExchangeOnline -Confirm:$false -ErrorAction SilentlyContinue
@@ -867,7 +894,7 @@ function Read-BulkWorkerReportSelectionsFromFile {
                 Write-Host "Connecting to Exchange Online..." -ForegroundColor Yellow
                 $exoOnWindows = [System.Runtime.InteropServices.RuntimeInformation]::IsOSPlatform([System.Runtime.InteropServices.OSPlatform]::Windows)
                 if ($exoOnWindows) {
-                    Write-Host "A browser window will open for authentication - typically 15-60 seconds total." -ForegroundColor Yellow
+                    if ($keeperUpn) { Write-Host "A browser window will open for $keeperUpn. Complete the Microsoft sign-in if it asks." -ForegroundColor Yellow } else { Write-Host "A browser window will open for authentication - typically 15-60 seconds total." -ForegroundColor Yellow }
                     Write-Host "Please wait for the browser popup and complete the sign-in." -ForegroundColor Yellow
                     Write-Status "Waiting for browser popup (typically 15-60 seconds)..."
                 } else {
@@ -879,7 +906,12 @@ function Read-BulkWorkerReportSelectionsFromFile {
     
                 try {
                     # Connect-ExchangeOnline may take 15-60s; optional params are added only when supported by the installed module
-                    Connect-ExchangeOnlineWithDefaults
+                    $exoExtra = @{}
+                    if ($keeperUpn) {
+                        $exoCmd = Get-Command Connect-ExchangeOnline -ErrorAction SilentlyContinue
+                        if ($exoCmd -and $exoCmd.Parameters.ContainsKey('UserPrincipalName')) { $exoExtra.UserPrincipalName = $keeperUpn }
+                    }
+                    Connect-ExchangeOnlineWithDefaults -AdditionalParams $exoExtra
                     $exchangeAuthenticated = $true
                     Write-Status "Exchange Online authentication successful!"
                     Write-Host "Exchange Online authentication successful!" -ForegroundColor Green
