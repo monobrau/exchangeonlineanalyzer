@@ -1217,8 +1217,19 @@ function Get-InvestigateNormalizedPath {
 }
 
 function Get-InvestigatePackRoots {
+    $docs = if (Get-Command Get-EoaDocumentsFolder -ErrorAction SilentlyContinue) {
+        Get-EoaDocumentsFolder
+    } else {
+        $d = [Environment]::GetFolderPath('MyDocuments')
+        if ([string]::IsNullOrWhiteSpace($d)) {
+            $home = [string]$env:HOME
+            if ([string]::IsNullOrWhiteSpace($home)) { $home = '/var/lib/exchangeonlineanalyzer' }
+            $d = Join-Path $home 'Documents'
+        }
+        $d
+    }
     @(
-        Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'ExchangeOnlineAnalyzer\SecurityInvestigation'
+        Join-Path $docs 'ExchangeOnlineAnalyzer/SecurityInvestigation'
     )
 }
 

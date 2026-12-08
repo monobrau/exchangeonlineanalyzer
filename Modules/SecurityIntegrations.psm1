@@ -1,5 +1,16 @@
 function Get-SecurityInvestigationRoot {
-    Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'ExchangeOnlineAnalyzer\SecurityInvestigation'
+    $docs = if (Get-Command Get-EoaDocumentsFolder -ErrorAction SilentlyContinue) {
+        Get-EoaDocumentsFolder
+    } else {
+        $d = [Environment]::GetFolderPath('MyDocuments')
+        if ([string]::IsNullOrWhiteSpace($d)) {
+            $home = [string]$env:HOME
+            if ([string]::IsNullOrWhiteSpace($home)) { $home = '/var/lib/exchangeonlineanalyzer' }
+            $d = Join-Path $home 'Documents'
+        }
+        $d
+    }
+    Join-Path $docs 'ExchangeOnlineAnalyzer/SecurityInvestigation'
 }
 
 function Get-SecurityIntegrationExportFolder {

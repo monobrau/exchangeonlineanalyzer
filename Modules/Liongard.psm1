@@ -399,4 +399,53 @@ function Export-LiongardContext {
     return @($files)
 }
 
-Export-ModuleMember -Function Get-LiongardConfigurationStatus,Invoke-LiongardApi,Find-LiongardEnvironmentByCompanyName,Get-LiongardHuntressCapabilities,Get-LiongardSentinelOneCapabilities,Resolve-LiongardClient,Export-LiongardContext
+function Invoke-LiongardInventoryQuery {
+    param(
+        [Parameter(Mandatory)][string]$RelativePath,
+        [int]$EnvironmentId,
+        [array]$Filters = @()
+    )
+    $body = @{
+        Environment = $EnvironmentId
+        Pagination  = @{ Page = 1; PageSize = 25 }
+        Sorting     = @(
+            @{ SortBy = 'Hostname'; Direction = 'ASC' },
+            @{ SortBy = 'Hostname'; Direction = 'ASC' }
+        )
+    }
+    if ($Filters -and @($Filters).Count) {
+        $list = @($Filters)
+        if ($list.Count -eq 1) { $list = @($list[0], $list[0]) }
+        $body.Filters = $list
+    }
+    $result = Invoke-LiongardApi -Method POST -RelativePath $RelativePath -Body $body
+    $data = $result
+    if ($result -and $result.PSObject.Properties.Name -contains 'Data') { $data = $result.Data }
+    if ($data -and $data.PSObject.Properties.Name -contains 'DeviceProfiles') { return @($data.DeviceProfiles) }
+    if ($data -and $data.PSObject.Properties.Name -contains 'Identities') { return @($data.Identities) }
+    return @()
+}
+
+function Get-LiongardDeviceProfiles {
+    param(
+        [Parameter(Mandatory)][int]$EnvironmentId,
+        [string]$Hostname = '',
+        [string]$LastLoginUser = ''
+    )
+    $filterBy = if ($LastLoginUser.Trim()) { 'LastLoginUser' } else { 'Hostname' }
+    $value = if ($LastLoginUser.Trim()) { $LastLoginUser.Trim() } else { $Hostname }
+    $filter = @(@{ FilterBy = $filterBy; Op = 'matches_exactly'; Value = $value })
+    return @(Invoke-LiongardInventoryQuery -RelativePath 'inventory/device-profiles/query' -EnvironmentId $EnvironmentId -Filters $filter)
+}
+
+function Get-LiongardIdentities {
+    param(
+        [Parameter(Mandatory)][int]$EnvironmentId,
+        [Parameter(Mandatory)][string]$FilterBy,
+        [Parameter(Mandatory)][string]$Value
+    )
+    $filter = @(@{ FilterBy = $FilterBy; Op = 'matches_exactly'; Value = $Value })
+    return @(Invoke-LiongardInventoryQuery -RelativePath 'inventory/identities/query' -EnvironmentId $EnvironmentId -Filters $filter)
+}
+
+Export-ModuleMember -Function Get-LiongardConfigurationStatus,Invoke-LiongardApi,Find-LiongardEnvironmentByCompanyName,Get-LiongardHuntressCapabilities,Get-LiongardSentinelOneCapabilities,Resolve-LiongardClient,Export-LiongardContext,Get-LiongardDeviceProfiles,Get-LiongardIdentities
