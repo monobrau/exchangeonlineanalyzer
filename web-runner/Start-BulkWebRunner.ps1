@@ -1368,6 +1368,123 @@ function Handle-ApiRequest {
         return @{ ok = $true; files = $copied }
     }
 
+    if ($Path -match '^/api/tenants/(\d+)/multi-hunter$' -and $Method -eq 'POST') {
+        if (-not $script:BulkSession) { throw 'No session.' }
+        $clientNumber = [int]$Matches[1]
+        if (-not $script:BulkSession.Tenants.ContainsKey([string]$clientNumber)) {
+            throw "Unknown tenant client number: $clientNumber"
+        }
+
+        Import-Module (Join-Path $script:ProjectRoot 'Modules\MultiAccountHunter.psm1') -Force -ErrorAction Stop
+
+        $mode = [string]$Body.mode
+        $users = @($Body.users)
+        $instructions = [string]$Body.instructions
+        $days = [int]$Body.days
+        if ($days -lt 1) { $days = 7 }
+        if ($days -gt 90) { $days = 90 }
+
+        $endTime = [datetime]::Now
+        $startTime = $endTime.AddDays(-1 * $days)
+
+        $userList = @(Get-MultiAccountHunterUserList -Mode $mode -Users $users -Session $script:BulkSession -ClientNumber $clientNumber -MaxUsers 500)
+        if ($userList.Count -eq 0) { throw 'No users to investigate.' }
+
+        $pullResult = Invoke-MultiAccountDataPull -Session $script:BulkSession -ClientNumber $clientNumber -Users $userList -StartTime $startTime -EndTime $endTime
+        $summary = ConvertTo-MultiAccountAuditSummary -Results $pullResult.Results -Instructions $instructions -Days $days
+
+        $tenant = $script:BulkSession.Tenants[[string]$clientNumber]
+        $outputFolder = $tenant.OutputFolder
+        $ticketNumber = if ($Body.ticketId) { [string]$Body.ticketId } else { '' }
+
+        $export = Export-MultiAccountHunterReport -Summary $summary -OutputFolder $outputFolder -TicketNumber $ticketNumber
+
+        $findingsSummary = ''
+        if ($export.FindingCount -gt 0) {
+            $findingsSummary = "$($export.FindingCount) finding(s) exported to CSV."
+        }
+
+        $report = @"
+MULTI-ACCOUNT THREAT HUNTER REPORT
+
+Investigation Parameters:
+- Mode: $mode
+- Accounts reviewed: $($summary.TotalCount)
+- Successful pulls: $($summary.SuccessCount)
+- Failed pulls: $($summary.ErrorCount)
+- Time window: $days day(s)
+- Instructions: $instructions
+
+FINDINGS SUMMARY:
+$findingsSummary
+
+Per-Account Details:
+"@
+
+        foreach ($account in $summary.Accounts) {
+            $report += "`n`n--- $($account.UserPrincipalName) ---`n"
+            if ($account.Status -ne 'Success') {
+                $report += "Status: $($account.Status)`nError: $($account.Error)`n"
+                continue
+            }
+
+            $report += "Status: OK`n"
+            if ($account.Rules.Count -gt 0) {
+                $suspiciousRules = @($account.Rules | Where-Object {
+                    $_.Hidden -eq $true -or $_.RedirectTo -or $_.ForwardTo -or $_.ForwardAsAttachmentTo -or $_.DeleteMessage -eq $true
+                })
+                if ($suspiciousRules.Count -gt 0) {
+                    $report += "⚠ SUSPICIOUS RULES: $($suspiciousRules.Count)`n"
+                    foreach ($rule in $suspiciousRules) {
+                        $report += "  - $($rule.Name): Hidden=$($rule.Hidden), RedirectTo=$($rule.RedirectTo), ForwardTo=$($rule.ForwardTo), Delete=$($rule.DeleteMessage)`n"
+                    }
+                }
+                else {
+                    $report += "Inbox rules: $($account.Rules.Count) (none suspicious)`n"
+                }
+            }
+            if ($account.Forwards.Count -gt 0) {
+                $report += "⚠ FORWARDING: $($account.Forwards.Count) forward(s) configured`n"
+                foreach ($fwd in $account.Forwards) {
+                    $report += "  - $($fwd.Address) (Field: $($fwd.Field))`n"
+                }
+            }
+            if ($account.SignIns.Count -gt 0) {
+                $riskySignIns = @($account.SignIns | Where-Object { $_.RiskLevelDuringSignIn -eq 'high' -or $_.RiskLevelAggregated -eq 'high' })
+                if ($riskySignIns.Count -gt 0) {
+                    $report += "⚠ HIGH-RISK SIGN-INS: $($riskySignIns.Count)`n"
+                }
+                $report += "Sign-ins: $($account.SignIns.Count) in window`n"
+            }
+            if ($account.MessageTrace.Count -gt 0) {
+                $report += "Messages: $($account.MessageTrace.Count) in window`n"
+            }
+            if ($account.Alerts.Count -gt 0) {
+                $report += "⚠ ALERTS: $($account.Alerts.Count)`n"
+            }
+            if ($account.OAuth.Count -gt 0) {
+                $report += "OAuth apps: $($account.OAuth.Count)`n"
+            }
+        }
+
+        $report += "`n`nExported files:`n- Summary: $($export.SummaryFile)`n"
+        if ($export.FindingsFile) {
+            $report += "- Findings: $($export.FindingsFile)`n"
+        }
+
+        return @{
+            ok           = $true
+            accountCount = $summary.TotalCount
+            successCount = $summary.SuccessCount
+            errorCount   = $summary.ErrorCount
+            findingCount = $export.FindingCount
+            findings     = $findingsSummary
+            report       = $report
+            summaryFile  = $export.SummaryFile
+            findingsFile = $export.FindingsFile
+        }
+    }
+
     throw "Not found: $Method $Path"
 }
 
