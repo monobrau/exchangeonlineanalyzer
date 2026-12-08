@@ -1,3 +1,67 @@
+function Get-MultiAccountHunterSettings {
+    [CmdletBinding()]
+    param(
+        [string]$SettingsPath = ''
+    )
+    
+    $defaults = @{
+        MaxAllAccountsLimit = 500
+        LlmProvider = ''
+        LlmModel = ''
+        LlmApiKey = ''
+    }
+    
+    if ([string]::IsNullOrWhiteSpace($SettingsPath)) {
+        $SettingsPath = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'ExchangeOnlineAnalyzer\multi-hunter-settings.json'
+    }
+    
+    if (Test-Path -LiteralPath $SettingsPath) {
+        try {
+            $loaded = Get-Content -LiteralPath $SettingsPath -Raw | ConvertFrom-Json
+            foreach ($key in $defaults.Keys) {
+                if ($loaded.PSObject.Properties.Name -contains $key -and $null -ne $loaded.$key) {
+                    $defaults[$key] = $loaded.$key
+                }
+            }
+        }
+        catch {
+            Write-Warning "Failed to load multi-hunter settings: $($_.Exception.Message)"
+        }
+    }
+    
+    return [pscustomobject]$defaults
+}
+
+function Set-MultiAccountHunterSettings {
+    [CmdletBinding()]
+    param(
+        [int]$MaxAllAccountsLimit = 0,
+        [string]$LlmProvider = '',
+        [string]$LlmModel = '',
+        [string]$LlmApiKey = '',
+        [string]$SettingsPath = ''
+    )
+    
+    $current = Get-MultiAccountHunterSettings -SettingsPath $SettingsPath
+    
+    if ($MaxAllAccountsLimit -gt 0) { $current.MaxAllAccountsLimit = $MaxAllAccountsLimit }
+    if (-not [string]::IsNullOrWhiteSpace($LlmProvider)) { $current.LlmProvider = $LlmProvider.Trim() }
+    if (-not [string]::IsNullOrWhiteSpace($LlmModel)) { $current.LlmModel = $LlmModel.Trim() }
+    if (-not [string]::IsNullOrWhiteSpace($LlmApiKey)) { $current.LlmApiKey = $LlmApiKey.Trim() }
+    
+    if ([string]::IsNullOrWhiteSpace($SettingsPath)) {
+        $SettingsPath = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'ExchangeOnlineAnalyzer\multi-hunter-settings.json'
+    }
+    
+    $dir = Split-Path -Parent $SettingsPath
+    if (-not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
+    
+    $current | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $SettingsPath -Encoding UTF8
+    return $current
+}
+
 function Get-MultiAccountHunterUserList {
     [CmdletBinding()]
     param(
@@ -12,10 +76,17 @@ function Get-MultiAccountHunterUserList {
         [Parameter(Mandatory = $true)]
         [int]$ClientNumber,
         
-        [int]$MaxUsers = 500
+        [int]$MaxUsers = 0,
+        
+        [string]$SettingsPath = ''
     )
 
     if ($Mode -eq 'all') {
+        if ($MaxUsers -le 0) {
+            $settings = Get-MultiAccountHunterSettings -SettingsPath $SettingsPath
+            $MaxUsers = $settings.MaxAllAccountsLimit
+        }
+        
         $cmd = "Get-MgUser -All -Property UserPrincipalName,DisplayName,AccountEnabled -ErrorAction Stop | Where-Object { `$_.AccountEnabled -eq `$true } | Select-Object -ExpandProperty UserPrincipalName"
         $result = Send-BulkRunnerCommand -Session $Session -ClientNumber $ClientNumber -Command $cmd -TimeoutSeconds 120 -NoWait
         if (-not $result) { throw 'Failed to retrieve user list from tenant.' }
@@ -25,8 +96,8 @@ function Get-MultiAccountHunterUserList {
         if (-not $response) { throw 'No response from user list command.' }
         
         $lines = @($response -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -match '@' })
-        if ($lines.Count -gt $MaxUsers) {
-            Write-Warning "Tenant has $($lines.Count) users. Limiting to first $MaxUsers for safety."
+        if ($MaxUsers -gt 0 -and $lines.Count -gt $MaxUsers) {
+            Write-Warning "Tenant has $($lines.Count) users. Limiting to first $MaxUsers (configurable in multi-hunter-settings.json)."
             $lines = @($lines | Select-Object -First $MaxUsers)
         }
         return @($lines)
@@ -301,4 +372,254 @@ function Export-MultiAccountHunterReport {
     }
 }
 
-Export-ModuleMember -Function Get-MultiAccountHunterUserList, Invoke-MultiAccountDataPull, ConvertTo-MultiAccountAuditSummary, Export-MultiAccountHunterReport
+function Search-ConnectWiseManageTickets {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Keyword,
+        
+        [datetime]$StartDate = (Get-Date).AddDays(-90),
+        
+        [datetime]$EndDate = (Get-Date),
+        
+        [int]$MaxResults = 100,
+        
+        [object]$Credentials = $null,
+        
+        [object]$Settings = $null
+    )
+    
+    Import-Module (Join-Path $PSScriptRoot 'ConnectWiseManage.psm1') -Force -ErrorAction Stop
+    
+    if (-not $Credentials) {
+        $Credentials = Get-ConnectWiseManageCredentialsFromSettings -Settings $Settings
+    }
+    
+    if (-not (Test-ConnectWiseManageCredentialsComplete -Credentials $Credentials)) {
+        $status = Get-ConnectWiseManageConfigurationStatus -Settings $Settings
+        throw $status.Message
+    }
+    
+    $escaped = [Uri]::EscapeDataString($Keyword)
+    $conditions = "summary contains `"$Keyword`" or initialDescription contains `"$Keyword`""
+    
+    $start = $StartDate.ToString('yyyy-MM-ddT00:00:00Z')
+    $end = $EndDate.ToString('yyyy-MM-ddT23:59:59Z')
+    $conditions += " and dateEntered >= [$start] and dateEntered <= [$end]"
+    
+    $conditionsEncoded = [Uri]::EscapeDataString($conditions)
+    
+    $results = @()
+    $page = 1
+    $pageSize = 100
+    
+    while ($results.Count -lt $MaxResults) {
+        $path = "service/tickets?conditions=$conditionsEncoded&orderBy=id desc&page=$page&pageSize=$pageSize"
+        
+        try {
+            $response = Invoke-ConnectWiseManageApi -Credentials $Credentials -Method GET -RelativePath $path
+            if (-not $response -or $response.Count -eq 0) { break }
+            
+            $results += @($response)
+            if ($response.Count -lt $pageSize) { break }
+            $page++
+        }
+        catch {
+            Write-Warning "ConnectWise search failed: $($_.Exception.Message)"
+            break
+        }
+    }
+    
+    if ($results.Count -gt $MaxResults) {
+        $results = @($results | Select-Object -First $MaxResults)
+    }
+    
+    return @($results)
+}
+
+function Invoke-MultiAccountLlmAnalysis {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [object]$Summary,
+        
+        [Parameter(Mandatory = $true)]
+        [string]$Instructions,
+        
+        [string]$SettingsPath = '',
+        
+        [string]$TicketContent = ''
+    )
+    
+    Import-Module (Join-Path $PSScriptRoot 'EmailTriage.psm1') -Force -ErrorAction Stop
+    
+    $settings = Get-MultiAccountHunterSettings -SettingsPath $SettingsPath
+    $provider = [string]$settings.LlmProvider
+    $model = [string]$settings.LlmModel
+    $apiKey = [string]$settings.LlmApiKey
+    
+    if ([string]::IsNullOrWhiteSpace($provider) -or $provider -eq 'none') {
+        return $null
+    }
+    
+    if (-not $model) {
+        if ($provider -eq 'chatgpt') { $model = 'gpt-4o' }
+        elseif ($provider -eq 'claude') { $model = 'claude-3-5-sonnet-20241022' }
+        elseif ($provider -eq 'hatz') { $model = 'claude-3-5-sonnet-20241022' }
+        else { throw "Unknown provider: $provider" }
+    }
+    
+    if ([string]::IsNullOrWhiteSpace($apiKey)) {
+        throw 'LLM API key not configured. Set it in multi-hunter-settings.json or use rule-based analysis only.'
+    }
+    
+    $brief = New-Object System.Text.StringBuilder
+    [void]$brief.AppendLine("MULTI-ACCOUNT THREAT HUNTER ANALYSIS")
+    [void]$brief.AppendLine("")
+    [void]$brief.AppendLine("Investigation Parameters:")
+    [void]$brief.AppendLine("- Mode: $($Summary.Mode)")
+    [void]$brief.AppendLine("- Accounts reviewed: $($Summary.TotalCount)")
+    [void]$brief.AppendLine("- Time window: $($Summary.WindowDays) day(s)")
+    [void]$brief.AppendLine("- Instructions: $Instructions")
+    [void]$brief.AppendLine("")
+    
+    if (-not [string]::IsNullOrWhiteSpace($TicketContent)) {
+        [void]$brief.AppendLine("TICKET CONTEXT:")
+        [void]$brief.AppendLine($TicketContent.Substring(0, [Math]::Min(2000, $TicketContent.Length)))
+        [void]$brief.AppendLine("")
+    }
+    
+    [void]$brief.AppendLine("PER-ACCOUNT FINDINGS:")
+    [void]$brief.AppendLine("")
+    
+    $accountsShown = 0
+    $maxAccounts = 50
+    
+    foreach ($account in $Summary.Accounts) {
+        if ($accountsShown -ge $maxAccounts) {
+            [void]$brief.AppendLine("... ($($Summary.TotalCount - $accountsShown) more accounts not shown for brevity)")
+            break
+        }
+        
+        [void]$brief.AppendLine("--- $($account.UserPrincipalName) ---")
+        
+        if ($account.Status -ne 'Success') {
+            [void]$brief.AppendLine("Status: $($account.Status) - $($account.Error)")
+            [void]$brief.AppendLine("")
+            $accountsShown++
+            continue
+        }
+        
+        $hasFinding = $false
+        
+        if ($account.Rules -and $account.Rules.Count -gt 0) {
+            $suspiciousRules = @($account.Rules | Where-Object {
+                $_.Hidden -eq $true -or $_.RedirectTo -or $_.ForwardTo -or $_.ForwardAsAttachmentTo -or $_.DeleteMessage -eq $true
+            })
+            if ($suspiciousRules.Count -gt 0) {
+                $hasFinding = $true
+                [void]$brief.AppendLine("SUSPICIOUS INBOX RULES: $($suspiciousRules.Count)")
+                foreach ($rule in $suspiciousRules) {
+                    [void]$brief.AppendLine("  - Name: $($rule.Name)")
+                    [void]$brief.AppendLine("    Hidden: $($rule.Hidden)")
+                    if ($rule.RedirectTo) { [void]$brief.AppendLine("    RedirectTo: $($rule.RedirectTo)") }
+                    if ($rule.ForwardTo) { [void]$brief.AppendLine("    ForwardTo: $($rule.ForwardTo)") }
+                    if ($rule.ForwardAsAttachmentTo) { [void]$brief.AppendLine("    ForwardAsAttachmentTo: $($rule.ForwardAsAttachmentTo)") }
+                    if ($rule.DeleteMessage) { [void]$brief.AppendLine("    DeleteMessage: True") }
+                }
+            }
+        }
+        
+        if ($account.Forwards -and $account.Forwards.Count -gt 0) {
+            $hasFinding = $true
+            [void]$brief.AppendLine("FORWARDING CONFIGURED: $($account.Forwards.Count)")
+            foreach ($fwd in $account.Forwards) {
+                [void]$brief.AppendLine("  - $($fwd.Address) (Field: $($fwd.Field))")
+            }
+        }
+        
+        if ($account.SignIns -and $account.SignIns.Count -gt 0) {
+            $riskySignIns = @($account.SignIns | Where-Object {
+                $_.RiskLevelDuringSignIn -eq 'high' -or $_.RiskLevelAggregated -eq 'high'
+            })
+            if ($riskySignIns.Count -gt 0) {
+                $hasFinding = $true
+                [void]$brief.AppendLine("HIGH-RISK SIGN-INS: $($riskySignIns.Count)")
+            }
+            else {
+                [void]$brief.AppendLine("Sign-ins: $($account.SignIns.Count) (none high-risk)")
+            }
+        }
+        
+        if ($account.Alerts -and $account.Alerts.Count -gt 0) {
+            $hasFinding = $true
+            [void]$brief.AppendLine("ALERTS: $($account.Alerts.Count)")
+        }
+        
+        if ($account.OAuth -and $account.OAuth.Count -gt 0) {
+            [void]$brief.AppendLine("OAuth apps: $($account.OAuth.Count)")
+        }
+        
+        if ($account.MessageTrace -and $account.MessageTrace.Count -gt 0) {
+            [void]$brief.AppendLine("Messages: $($account.MessageTrace.Count) in window")
+        }
+        
+        if (-not $hasFinding) {
+            [void]$brief.AppendLine("No significant findings")
+        }
+        
+        [void]$brief.AppendLine("")
+        $accountsShown++
+    }
+    
+    $systemPrompt = @"
+You are a security analyst reviewing a multi-account threat investigation. 
+Analyze the evidence and respond to the investigation request.
+Provide a clear, actionable report that:
+1. Directly answers the investigation request
+2. Highlights critical findings and their severity
+3. Provides specific recommendations
+4. Notes any accounts that need immediate attention
+
+Be concise but thorough. Use plain language suitable for both technical and non-technical readers.
+"@
+    
+    $briefText = $brief.ToString()
+    
+    if ($briefText.Length -gt 100000) {
+        $briefText = $briefText.Substring(0, 100000) + "`n`n... (truncated for size)"
+    }
+    
+    try {
+        Import-Module (Join-Path $PSScriptRoot 'EmailTriage.psm1') -Force -ErrorAction Stop
+        
+        $aiSettingsPath = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'ExchangeOnlineAnalyzer\multi-hunter-ai.json'
+        $dir = Split-Path -Parent $aiSettingsPath
+        if (-not (Test-Path -LiteralPath $dir)) {
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        }
+        
+        $tempSettings = @{
+            provider = $provider
+            model = $model
+            apiKey = $apiKey
+        } | ConvertTo-Json -Compress
+        
+        $tempSettings | Set-Content -LiteralPath $aiSettingsPath -Encoding UTF8
+        
+        $request = Get-TriageAiReviewRequest -Provider $provider -Model $model -ApiKey $apiKey -Brief $briefText -SystemPrompt $systemPrompt -MaxTokens 2000
+        
+        $response = Invoke-RestMethod -Method Post -Uri $request.Uri -Headers $request.Headers -Body $request.Body -ContentType 'application/json' -TimeoutSec 300
+        
+        $text = ConvertFrom-TriageAiResponse -Response $response -Provider $provider
+        $text = ConvertTo-TriageAiPlainText -Text $text
+        
+        return $text.Trim()
+    }
+    catch {
+        Write-Warning "LLM analysis failed: $($_.Exception.Message)"
+        return $null
+    }
+}
+
+Export-ModuleMember -Function Get-MultiAccountHunterSettings, Set-MultiAccountHunterSettings, Get-MultiAccountHunterUserList, Invoke-MultiAccountDataPull, ConvertTo-MultiAccountAuditSummary, Export-MultiAccountHunterReport, Search-ConnectWiseManageTickets, Invoke-MultiAccountLlmAnalysis
