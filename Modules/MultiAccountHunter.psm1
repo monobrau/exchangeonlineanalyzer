@@ -695,4 +695,136 @@ Be concise but thorough. Use plain language suitable for both technical and non-
     }
 }
 
-Export-ModuleMember -Function Get-MultiAccountHunterSettings, Set-MultiAccountHunterSettings, Resolve-MultiAccountHunterLlmConfig, ConvertFrom-MultiAccountHunterUserListResponse, Get-MultiAccountHunterUserList, Invoke-MultiAccountDataPull, ConvertTo-MultiAccountAuditSummary, Export-MultiAccountHunterReport, Search-ConnectWiseManageTickets, Invoke-MultiAccountLlmAnalysis
+function Invoke-MultiAccountReportRevision {
+    <#
+    .SYNOPSIS
+        Rewrites a multi-account hunter report to follow a technician revision, using the
+        multi-account system prompt and report format (not the single-mailbox BEC review prompt).
+        LLM settings: multi-hunter-settings.json, then ai-review.settings.json, then rule-based
+        (the prior report is returned unchanged with a note). Works with or without a ticket.
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [AllowEmptyString()]
+        [string]$PriorReport,
+
+        [string]$Revision = '',
+
+        [string]$Instructions = '',
+
+        [string]$InvestigationType = '',
+
+        [string]$Mode = '',
+
+        [string[]]$Users = @(),
+
+        [int]$Days = 0,
+
+        [string]$TicketContent = '',
+
+        [string]$SettingsPath = '',
+
+        [string]$AiReviewSettingsPath = ''
+    )
+
+    $prior = ([string]$PriorReport).Trim()
+    if (-not $prior) { throw 'Run the multi-account investigation before revising the review.' }
+
+    $revisionText = ([string]$Revision).Trim()
+    if (-not $revisionText) {
+        $revisionText = 'Review the previous report again. Keep the same facts and the same conclusions unless the report itself contradicts them.'
+    }
+
+    $scopeText = switch (([string]$Mode).Trim().ToLowerInvariant()) {
+        'all' { 'All accounts in the tenant' }
+        'specific' {
+            $n = @($Users | Where-Object { $_ }).Count
+            if ($n -gt 0) { "Specific accounts ($n selected)" } else { 'Specific accounts' }
+        }
+        default { if ($Mode) { [string]$Mode } else { 'Not specified' } }
+    }
+
+    $config = Resolve-MultiAccountHunterLlmConfig -SettingsPath $SettingsPath -AiReviewSettingsPath $AiReviewSettingsPath
+    $provider = [string]$config.Provider
+    $model = [string]$config.Model
+    $source = [string]$config.Source
+
+    if (-not $config.Configured) {
+        return [pscustomobject]@{
+            Report       = $prior
+            Revised      = $false
+            Provider     = ''
+            Model        = ''
+            Source       = 'none'
+            AnalysisNote = 'Revision: rule-based. No LLM provider and key found in multi-hunter-settings.json or ai-review.settings.json, so the previous report is unchanged.'
+            Error        = 'No LLM provider and key in multi-hunter-settings.json or ai-review.settings.json.'
+        }
+    }
+
+    $brief = New-Object System.Text.StringBuilder
+    [void]$brief.AppendLine('MULTI-ACCOUNT THREAT HUNTER REPORT REVISION')
+    [void]$brief.AppendLine('')
+    [void]$brief.AppendLine('Investigation Parameters:')
+    [void]$brief.AppendLine("- Scope: $scopeText")
+    if ($Days -gt 0) { [void]$brief.AppendLine("- Time window: $Days day(s)") }
+    if (([string]$InvestigationType).Trim()) { [void]$brief.AppendLine("- Investigation type: $(([string]$InvestigationType).Trim())") }
+    if (([string]$Instructions).Trim()) { [void]$brief.AppendLine("- Instructions: $(([string]$Instructions).Trim())") }
+    [void]$brief.AppendLine('')
+
+    if (-not [string]::IsNullOrWhiteSpace($TicketContent)) {
+        [void]$brief.AppendLine('TICKET CONTEXT:')
+        [void]$brief.AppendLine($TicketContent.Substring(0, [Math]::Min(2000, $TicketContent.Length)))
+        [void]$brief.AppendLine('')
+    }
+
+    [void]$brief.AppendLine('PREVIOUS MULTI-ACCOUNT REPORT:')
+    if ($prior.Length -gt 80000) { $prior = $prior.Substring(0, 80000) + "`n... (truncated for size)" }
+    [void]$brief.AppendLine($prior)
+    [void]$brief.AppendLine('')
+    [void]$brief.AppendLine('TECHNICIAN REVISION (apply this to the previous report):')
+    [void]$brief.AppendLine($revisionText.Substring(0, [Math]::Min(4000, $revisionText.Length)))
+
+    $systemPrompt = @(
+        'You are a security analyst revising a multi-account threat investigation report.'
+        'Rewrite the previous report so it follows the technician revision. Keep the same multi-account report format and headings as the previous report, starting with the heading MULTI-ACCOUNT THREAT HUNTER REPORT when the previous report has it.'
+        'Rules:'
+        '1. Use only facts already in the previous report, the investigation parameters, and the ticket context. Do not invent accounts, findings, or log results.'
+        '2. Keep findings the revision does not ask to change.'
+        '3. This is a multi-account report, not a single-mailbox triage. Do not add "Triage analysis" headings or verdict headings such as False positive, True positive, Authorized activity, or Next steps unless they are already in the previous report.'
+        '4. Reply in plain text only, with the full revised report and nothing before or after it.'
+    ) -join "`n"
+
+    try {
+        Import-Module (Join-Path $PSScriptRoot 'EmailTriage.psm1') -Force -ErrorAction Stop
+        $request = Get-TriageAiReviewRequest -Provider $provider -Model $model -ApiKey ([string]$config.ApiKey) -Brief $brief.ToString() -SystemPrompt $systemPrompt -MaxTokens 3000
+        $response = Invoke-RestMethod -Method Post -Uri $request.Uri -Headers $request.Headers -Body $request.Body -ContentType 'application/json' -TimeoutSec 300
+        $text = ConvertFrom-TriageAiResponse -Response $response -Provider $provider
+        $text = (ConvertTo-TriageAiPlainText -Text $text).Trim()
+        if (-not $text) { throw 'The model returned an empty report.' }
+        return [pscustomobject]@{
+            Report       = $text
+            Revised      = $true
+            Provider     = $provider
+            Model        = $model
+            Source       = $source
+            AnalysisNote = "Revision: LLM, provider $provider, model $model, settings from $source"
+            Error        = ''
+        }
+    }
+    catch {
+        $msg = [string]$_.Exception.Message
+        Write-Warning "Multi-account report revision failed: $msg"
+        return [pscustomobject]@{
+            Report       = $prior
+            Revised      = $false
+            Provider     = $provider
+            Model        = $model
+            Source       = $source
+            AnalysisNote = "Revision: rule-based fallback. The LLM call ($provider from $source) failed, so the previous report is unchanged."
+            Error        = $msg
+        }
+    }
+}
+
+Export-ModuleMember -Function Get-MultiAccountHunterSettings, Set-MultiAccountHunterSettings, Resolve-MultiAccountHunterLlmConfig, ConvertFrom-MultiAccountHunterUserListResponse, Get-MultiAccountHunterUserList, Invoke-MultiAccountDataPull, ConvertTo-MultiAccountAuditSummary, Export-MultiAccountHunterReport, Search-ConnectWiseManageTickets, Invoke-MultiAccountLlmAnalysis, Invoke-MultiAccountReportRevision
