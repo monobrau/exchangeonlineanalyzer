@@ -253,7 +253,7 @@
       </label>
     </div>
     <p class="muted">Multi-account runs can take several minutes. Progress shows below. Large tenants (>100 users) are batched automatically.</p>
-    <p class="muted"><strong>LLM Analysis:</strong> Configure in <code>%AppData%\ExchangeOnlineAnalyzer\multi-hunter-settings.json</code>. Set <code>LlmProvider</code> (chatgpt/claude/hatz), <code>LlmModel</code>, and <code>LlmApiKey</code>. Without LLM, falls back to rule-based analysis.</p>
+    <p class="muted"><strong>LLM Analysis:</strong> Configure in <code>%AppData%\ExchangeOnlineAnalyzer\multi-hunter-settings.json</code>. Set <code>LlmProvider</code> (chatgpt/claude/hatz), <code>LlmModel</code>, and <code>LlmApiKey</code>. If that file has no provider and key, the hunter uses the web runner's AI review settings in <code>web-runner/ai-review.settings.json</code>. With neither, it falls back to rule-based analysis. The report says which settings and provider were used.</p>
     </div>
     <div class="row">
       <label>Signed-in tenant

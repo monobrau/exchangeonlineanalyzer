@@ -18,7 +18,7 @@ function Get-MultiAccountHunterSettings {
     if (Test-Path -LiteralPath $SettingsPath) {
         try {
             $loaded = Get-Content -LiteralPath $SettingsPath -Raw | ConvertFrom-Json
-            foreach ($key in $defaults.Keys) {
+            foreach ($key in @($defaults.Keys)) {
                 if ($loaded.PSObject.Properties.Name -contains $key -and $null -ne $loaded.$key) {
                     $defaults[$key] = $loaded.$key
                 }
@@ -437,6 +437,50 @@ function Search-ConnectWiseManageTickets {
     return @($results)
 }
 
+function Resolve-MultiAccountHunterLlmConfig {
+    [CmdletBinding()]
+    param(
+        [string]$SettingsPath = '',
+        [string]$AiReviewSettingsPath = ''
+    )
+    
+    Import-Module (Join-Path $PSScriptRoot 'EmailTriage.psm1') -Force -ErrorAction Stop
+    $triage = Get-Module EmailTriage | Select-Object -First 1
+    
+    # 1. Explicit multi-hunter settings win.
+    $settings = Get-MultiAccountHunterSettings -SettingsPath $SettingsPath
+    $provider = ([string]$settings.LlmProvider).Trim().ToLowerInvariant()
+    $key = ([string]$settings.LlmApiKey).Trim()
+    if ($provider -and $provider -ne 'none' -and $key) {
+        $model = ([string]$settings.LlmModel).Trim()
+        if (-not $model) { $model = & $triage { param($pv) Get-TriageAiDefaultModel -Provider $pv } $provider }
+        return [pscustomobject]@{ Configured = $true; Provider = $provider; Model = $model; ApiKey = $key; Source = 'multi-hunter-settings.json' }
+    }
+    
+    # 2. Fall back to the web runner's AI review settings, read the same way the AI review reads them.
+    if ([string]::IsNullOrWhiteSpace($AiReviewSettingsPath)) {
+        $projectRoot = Split-Path $PSScriptRoot -Parent
+        $AiReviewSettingsPath = Join-Path $projectRoot 'web-runner\ai-review.settings.json'
+    }
+    if (Test-Path -LiteralPath $AiReviewSettingsPath) {
+        try {
+            $stored = & $triage { param($p) Read-TriageAiSettingsFile -Path $p } $AiReviewSettingsPath
+            $provider = ([string]$stored.provider).Trim().ToLowerInvariant()
+            $key = ([string]$stored.apiKey).Trim()
+            if ($provider -and $provider -ne 'none' -and $key) {
+                $model = ([string]$stored.model).Trim()
+                if (-not $model) { $model = & $triage { param($pv) Get-TriageAiDefaultModel -Provider $pv } $provider }
+                return [pscustomobject]@{ Configured = $true; Provider = $provider; Model = $model; ApiKey = $key; Source = 'ai-review.settings.json' }
+            }
+        }
+        catch {
+            Write-Warning "Could not read AI review settings: $($_.Exception.Message)"
+        }
+    }
+    
+    # 3. Nothing usable: the caller uses the rule-based report.
+    return [pscustomobject]@{ Configured = $false; Provider = ''; Model = ''; ApiKey = ''; Source = 'none' }
+}
 function Invoke-MultiAccountLlmAnalysis {
     [CmdletBinding()]
     param(
@@ -448,29 +492,21 @@ function Invoke-MultiAccountLlmAnalysis {
         
         [string]$SettingsPath = '',
         
-        [string]$TicketContent = ''
+        [string]$TicketContent = '',
+        
+        [string]$AiReviewSettingsPath = ''
     )
     
     Import-Module (Join-Path $PSScriptRoot 'EmailTriage.psm1') -Force -ErrorAction Stop
     
-    $settings = Get-MultiAccountHunterSettings -SettingsPath $SettingsPath
-    $provider = [string]$settings.LlmProvider
-    $model = [string]$settings.LlmModel
-    $apiKey = [string]$settings.LlmApiKey
+    $config = Resolve-MultiAccountHunterLlmConfig -SettingsPath $SettingsPath -AiReviewSettingsPath $AiReviewSettingsPath
+    $provider = [string]$config.Provider
+    $model = [string]$config.Model
+    $apiKey = [string]$config.ApiKey
+    $source = [string]$config.Source
     
-    if ([string]::IsNullOrWhiteSpace($provider) -or $provider -eq 'none') {
-        return $null
-    }
-    
-    if (-not $model) {
-        if ($provider -eq 'chatgpt') { $model = 'gpt-4o' }
-        elseif ($provider -eq 'claude') { $model = 'claude-3-5-sonnet-20241022' }
-        elseif ($provider -eq 'hatz') { $model = 'claude-3-5-sonnet-20241022' }
-        else { throw "Unknown provider: $provider" }
-    }
-    
-    if ([string]::IsNullOrWhiteSpace($apiKey)) {
-        throw 'LLM API key not configured. Set it in multi-hunter-settings.json or use rule-based analysis only.'
+    if (-not $config.Configured) {
+        return [pscustomobject]@{ Text = ''; Provider = ''; Model = ''; Source = 'none'; Endpoint = ''; Error = 'No LLM provider and key in multi-hunter-settings.json or ai-review.settings.json.' }
     }
     
     $brief = New-Object System.Text.StringBuilder
@@ -600,12 +636,14 @@ Be concise but thorough. Use plain language suitable for both technical and non-
         $text = ConvertFrom-TriageAiResponse -Response $response -Provider $provider
         $text = ConvertTo-TriageAiPlainText -Text $text
         
-        return $text.Trim()
+        $endpoint = ''
+        if ($request -and $request.Uri) { $endpoint = [string]$request.Uri }
+        return [pscustomobject]@{ Text = $text.Trim(); Provider = $provider; Model = $model; Source = $source; Endpoint = $endpoint; Error = '' }
     }
     catch {
         Write-Warning "LLM analysis failed: $($_.Exception.Message)"
-        return $null
+        return [pscustomobject]@{ Text = ''; Provider = $provider; Model = $model; Source = $source; Endpoint = ''; Error = $_.Exception.Message }
     }
 }
 
-Export-ModuleMember -Function Get-MultiAccountHunterSettings, Set-MultiAccountHunterSettings, Get-MultiAccountHunterUserList, Invoke-MultiAccountDataPull, ConvertTo-MultiAccountAuditSummary, Export-MultiAccountHunterReport, Search-ConnectWiseManageTickets, Invoke-MultiAccountLlmAnalysis
+Export-ModuleMember -Function Get-MultiAccountHunterSettings, Set-MultiAccountHunterSettings, Resolve-MultiAccountHunterLlmConfig, Get-MultiAccountHunterUserList, Invoke-MultiAccountDataPull, ConvertTo-MultiAccountAuditSummary, Export-MultiAccountHunterReport, Search-ConnectWiseManageTickets, Invoke-MultiAccountLlmAnalysis

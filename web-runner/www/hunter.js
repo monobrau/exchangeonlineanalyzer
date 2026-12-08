@@ -2748,6 +2748,9 @@ async function runMultiAccountInvestigation() {
   if (data.llmAnalysis) {
     appendMultiProgressLog('LLM analysis included in report.');
   }
+  if (data.analysisNote) {
+    appendMultiProgressLog(data.analysisNote);
+  }
 
   state.review = data.report || '';
   $('review').value = state.review;
