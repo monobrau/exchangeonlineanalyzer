@@ -109,7 +109,7 @@
 </head>
 <body>
   <h1>Threat hunter</h1>
-  <p class="intro muted">Open Security tickets. Posting writes notes as <span id="memberLabel">cknospe</span> and sets the status. It does not close the ticket.</p>
+  <p class="intro muted">Open Security tickets. Posting writes notes as <span id="memberLabel">cknospe</span> and sets the status. It does not close the ticket. Multi-account mode can run with or without a ticket.</p>
   <div class="layout">
   <section class="card queueCard">
     <div class="row">
@@ -171,13 +171,24 @@
   <div class="work">
   <div class="workBar" id="workBar" hidden>
     <button type="button" id="btnBackToQueue">Back to tickets</button>
+    <button type="button" id="btnStartWithoutTicket" hidden>Start investigation without ticket</button>
     <span id="workBarTitle"></span>
   </div>
   <section class="card" id="ticketCard" hidden>
     <details id="ticketSetup" open>
     <summary id="ticketTitle">Mailbox and status</summary>
     <p id="ticketMeta" class="muted"></p>
-    <h2>User</h2>
+    <h2>Investigation scope</h2>
+    <div class="row">
+      <label>Mode
+        <select id="hunterMode">
+          <option value="single">Single user (ticket-based)</option>
+          <option value="multi">Multiple users / Custom investigation</option>
+        </select>
+      </label>
+    </div>
+
+    <div id="singleUserSection">
     <p class="muted">Search the signed-in tenant and choose the person before the check. The contact on the ticket is not always the mailbox.</p>
     <div class="row">
       <label>Search
@@ -194,6 +205,47 @@
       <label>From the alert
         <select id="mailboxPick"><option value="">Choose an address</option></select>
       </label>
+    </div>
+    </div>
+
+    <div id="multiUserSection" hidden>
+    <div class="row">
+      <label>Target accounts
+        <select id="accountScope">
+          <option value="specific">Specific accounts (enter below)</option>
+          <option value="all">All accounts in tenant</option>
+        </select>
+      </label>
+    </div>
+    <div class="row" id="specificAccountsRow">
+      <label>User list (one per line or comma-separated)
+        <textarea id="userList" placeholder="user1@company.com&#10;user2@company.com&#10;user3@company.com" style="min-height:6rem"></textarea>
+      </label>
+    </div>
+    <div class="row">
+      <label>Investigation type
+        <select id="investigationType">
+          <option value="">Custom (write below)</option>
+          <option value="full-compromise">Full compromise review</option>
+          <option value="suspicious-rules">Suspicious inbox rules & forwarding</option>
+          <option value="risky-signins">Impossible travel & risky sign-ins</option>
+          <option value="email-blast">Mass-mail / Email blast investigation</option>
+          <option value="mfa-changes">MFA & auth method changes</option>
+          <option value="oauth-review">OAuth app consent review</option>
+        </select>
+      </label>
+    </div>
+    <div class="row">
+      <label>Custom instructions
+        <textarea id="customInstructions" placeholder="e.g., 'Review for any signs of compromise in all accounts' or 'Find email blast tickets related to phishing campaign from sender@evil.com'" style="min-height:4.5rem"></textarea>
+      </label>
+    </div>
+    <div class="row">
+      <label>Time window (days)
+        <input type="number" id="multiWindowDays" min="1" max="90" value="7" style="min-width:5rem" />
+      </label>
+    </div>
+    <p class="muted">Multi-account runs can take several minutes. Progress shows below. Large tenants (>100 users) are batched automatically.</p>
     </div>
     <div class="row">
       <label>Signed-in tenant
@@ -233,10 +285,15 @@
     <p id="statusChange" class="status"></p>
     <button type="button" class="primary" id="btnTriage">Triage alert</button>
     <button type="button" id="btnScan">Run threat check</button>
+    <button type="button" id="btnMultiScan" hidden>Run multi-account investigation</button>
     <button type="button" id="btnReturn">Send back to Security queue</button>
     <button type="button" id="btnReviewAgain" hidden>Review again</button>
     <button type="button" id="btnRepull" hidden>Pull longer window and review again</button>
     <p id="scanStatus" class="status"></p>
+    <div id="multiProgress" hidden style="margin-top:0.5rem">
+      <div class="muted" style="font-size:0.9rem" id="multiProgressText"></div>
+      <pre id="multiProgressLog" class="muted" style="max-height:12rem; overflow:auto; margin:0.35rem 0 0; font-size:0.85rem"></pre>
+    </div>
     </details>
   </section>
 
