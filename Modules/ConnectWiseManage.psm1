@@ -1094,7 +1094,18 @@ function ConvertTo-ConnectWiseManageHunterNoteKind {
 function Get-ConnectWiseManageHunterAuditPath {
     param([string]$Path)
     if (-not [string]::IsNullOrWhiteSpace($Path)) { return $Path }
-    return Join-Path $env:APPDATA 'ExchangeOnlineAnalyzer\hunter-manage-log.jsonl'
+    # APPDATA is not set on the Linux runner. Join-Path throws on a null base, which broke the ticket notes request.
+    $base = [string]$env:APPDATA
+    if ([string]::IsNullOrWhiteSpace($base)) {
+        $base = [string]$env:XDG_DATA_HOME
+        if ([string]::IsNullOrWhiteSpace($base)) {
+            $homeDir = [string]$HOME
+            if ([string]::IsNullOrWhiteSpace($homeDir)) { $homeDir = [Environment]::GetFolderPath('UserProfile') }
+            if (-not [string]::IsNullOrWhiteSpace($homeDir)) { $base = Join-Path (Join-Path $homeDir '.local') 'share' }
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($base)) { $base = [System.IO.Path]::GetTempPath() }
+    return Join-Path (Join-Path $base 'ExchangeOnlineAnalyzer') 'hunter-manage-log.jsonl'
 }
 
 function Get-ConnectWiseManageHunterAuditAction {
