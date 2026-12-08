@@ -1387,11 +1387,12 @@ function Handle-ApiRequest {
         $endTime = [datetime]::Now
         $startTime = $endTime.AddDays(-1 * $days)
 
-        $userList = @(Get-MultiAccountHunterUserList -Mode $mode -Users $users -Session $script:BulkSession -ClientNumber $clientNumber -MaxUsers 500)
+        $userList = @(Get-MultiAccountHunterUserList -Mode $mode -Users $users -Session $script:BulkSession -ClientNumber $clientNumber)
         if ($userList.Count -eq 0) { throw 'No users to investigate.' }
 
         $pullResult = Invoke-MultiAccountDataPull -Session $script:BulkSession -ClientNumber $clientNumber -Users $userList -StartTime $startTime -EndTime $endTime
         $summary = ConvertTo-MultiAccountAuditSummary -Results $pullResult.Results -Instructions $instructions -Days $days
+        $summary | Add-Member -MemberType NoteProperty -Name 'Mode' -Value $mode -Force
 
         $tenant = $script:BulkSession.Tenants[[string]$clientNumber]
         $outputFolder = $tenant.OutputFolder
@@ -1404,7 +1405,34 @@ function Handle-ApiRequest {
             $findingsSummary = "$($export.FindingCount) finding(s) exported to CSV."
         }
 
-        $report = @"
+        $llmAnalysis = $null
+        try {
+            $llmAnalysis = Invoke-MultiAccountLlmAnalysis -Summary $summary -Instructions $instructions -TicketContent ([string]$Body.ticketContent)
+        }
+        catch {
+            Write-Warning "LLM analysis unavailable: $($_.Exception.Message)"
+        }
+
+        $report = if ($llmAnalysis) {
+            @"
+MULTI-ACCOUNT THREAT HUNTER REPORT
+
+$llmAnalysis
+
+---
+
+RULE-BASED FINDINGS SUMMARY:
+$findingsSummary
+
+Investigation Parameters:
+- Mode: $mode
+- Accounts reviewed: $($summary.TotalCount)
+- Successful pulls: $($summary.SuccessCount)
+- Failed pulls: $($summary.ErrorCount)
+- Time window: $days day(s)
+"@
+        } else {
+            @"
 MULTI-ACCOUNT THREAT HUNTER REPORT
 
 Investigation Parameters:
@@ -1482,6 +1510,50 @@ Per-Account Details:
             report       = $report
             summaryFile  = $export.SummaryFile
             findingsFile = $export.FindingsFile
+            llmAnalysis  = ($null -ne $llmAnalysis)
+        }
+    }
+
+    if ($Path -match '^/api/tenants/(\d+)/search-tickets$' -and $Method -eq 'POST') {
+        Import-Module (Join-Path $script:ProjectRoot 'Modules\MultiAccountHunter.psm1') -Force -ErrorAction Stop
+        Import-Module (Join-Path $script:ProjectRoot 'Modules\Settings.psm1') -Force -ErrorAction SilentlyContinue
+        
+        $keyword = [string]$Body.keyword
+        if ([string]::IsNullOrWhiteSpace($keyword)) { throw 'Missing search keyword' }
+        
+        $startDate = if ($Body.startDate) { [datetime]$Body.startDate } else { (Get-Date).AddDays(-90) }
+        $endDate = if ($Body.endDate) { [datetime]$Body.endDate } else { Get-Date }
+        $maxResults = if ($Body.maxResults) { [int]$Body.maxResults } else { 100 }
+        
+        try {
+            $tickets = @(Search-ConnectWiseManageTickets -Keyword $keyword -StartDate $startDate -EndDate $endDate -MaxResults $maxResults)
+            
+            $results = @($tickets | ForEach-Object {
+                [pscustomobject]@{
+                    id = $_.id
+                    summary = $_.summary
+                    company = if ($_.company) { $_.company.name } else { '' }
+                    status = if ($_.status) { $_.status.name } else { '' }
+                    board = if ($_.board) { $_.board.name } else { '' }
+                    priority = if ($_.priority) { $_.priority.name } else { '' }
+                    dateEntered = $_.dateEntered
+                    contactName = $_.contactName
+                }
+            })
+            
+            return @{
+                ok = $true
+                count = $results.Count
+                tickets = $results
+            }
+        }
+        catch {
+            return @{
+                ok = $false
+                error = $_.Exception.Message
+                count = 0
+                tickets = @()
+            }
         }
     }
 

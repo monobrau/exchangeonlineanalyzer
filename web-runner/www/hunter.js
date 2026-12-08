@@ -2409,6 +2409,10 @@ const INVESTIGATION_PRESETS = {
     name: 'OAuth app consent review',
     instructions: 'Review OAuth application consents and delegated permissions. Flag high-risk permissions (Mail.ReadWrite, Mail.Send, Files.ReadWrite.All, User.ReadWrite.All), recently consented apps, apps from unknown publishers, and apps with suspicious names or permission scopes.',
   },
+  'ticket-search': {
+    name: 'ConnectWise ticket search',
+    instructions: 'Search ConnectWise Manage for tickets matching a keyword or topic. Enter the search term in custom instructions (e.g., "phishing", "email blast", "compromised account"). Results include ticket number, summary, company, status, and date.',
+  },
 };
 
 async function getInvestigationInstructions() {
@@ -2443,6 +2447,13 @@ function appendMultiProgressLog(text) {
 }
 
 async function runMultiAccountInvestigation() {
+  const investigationType = $('investigationType').value;
+  
+  if (investigationType === 'ticket-search') {
+    await runTicketSearch();
+    return;
+  }
+  
   const tenant = selectedTenant();
   if (!tenant) throw new Error('Add a tenant below and sign in to Exchange and Graph.');
   if (!tenant.graphAuthenticated && !tenant.exchangeAuthenticated) {
@@ -2487,6 +2498,9 @@ async function runMultiAccountInvestigation() {
   if (data.findings) {
     appendMultiProgressLog(`Findings summary: ${data.findings}`);
   }
+  if (data.llmAnalysis) {
+    appendMultiProgressLog('LLM analysis included in report.');
+  }
 
   state.review = data.report || '';
   $('review').value = state.review;
@@ -2494,6 +2508,70 @@ async function runMultiAccountInvestigation() {
   $('btnNotes').hidden = hasTicket ? false : true;
   showOutput('review');
   setStatus('scanStatus', `Multi-account investigation finished. ${data.accountCount || 0} account(s) reviewed.`);
+}
+
+async function runTicketSearch() {
+  const keyword = $('customInstructions').value.trim();
+  if (!keyword) {
+    throw new Error('Enter a search keyword in custom instructions (e.g., "phishing", "email blast").');
+  }
+
+  const tenant = selectedTenant();
+  if (!tenant) throw new Error('Add a tenant below (ConnectWise credentials needed for ticket search).');
+
+  $('multiProgress').hidden = false;
+  $('multiProgressLog').textContent = '';
+  setStatus('scanStatus', '');
+
+  appendMultiProgressLog(`Searching ConnectWise tickets for: "${keyword}"`);
+  appendMultiProgressLog('Date range: Last 90 days');
+
+  const clientNumber = tenant.clientNumber;
+
+  const data = await api(`/api/tenants/${clientNumber}/search-tickets`, {
+    method: 'POST',
+    body: JSON.stringify({
+      keyword,
+      startDate: new Date(Date.now() - 90 * 24 * 60 * 60 * 1000).toISOString(),
+      endDate: new Date().toISOString(),
+      maxResults: 100,
+    }),
+  }, 60000);
+
+  if (!data || !data.ok) {
+    throw new Error(data?.error || 'Ticket search failed.');
+  }
+
+  appendMultiProgressLog(`Found ${data.count} ticket(s).`);
+
+  let report = `CONNECTWISE TICKET SEARCH RESULTS\n\n`;
+  report += `Search keyword: "${keyword}"\n`;
+  report += `Date range: Last 90 days\n`;
+  report += `Results: ${data.count} ticket(s)\n\n`;
+
+  if (data.count === 0) {
+    report += 'No tickets found matching the search criteria.\n';
+  } else {
+    report += '--- Matching Tickets ---\n\n';
+    data.tickets.forEach((ticket) => {
+      report += `Ticket #${ticket.id}\n`;
+      report += `  Company: ${ticket.company || 'N/A'}\n`;
+      report += `  Summary: ${ticket.summary || 'N/A'}\n`;
+      report += `  Status: ${ticket.status || 'N/A'}\n`;
+      report += `  Board: ${ticket.board || 'N/A'}\n`;
+      report += `  Priority: ${ticket.priority || 'N/A'}\n`;
+      report += `  Date: ${formatEntered(ticket.dateEntered) || 'N/A'}\n`;
+      report += `  Contact: ${ticket.contactName || 'N/A'}\n`;
+      report += '\n';
+    });
+  }
+
+  state.review = report;
+  $('review').value = state.review;
+  $('btnReviseReview').hidden = true;
+  $('btnNotes').hidden = true;
+  showOutput('review');
+  setStatus('scanStatus', `Ticket search complete. ${data.count} ticket(s) found.`);
 }
 
 function startWithoutTicket() {
