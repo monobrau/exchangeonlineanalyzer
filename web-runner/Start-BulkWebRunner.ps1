@@ -211,11 +211,16 @@ function Resolve-TriageWebFolder {
     param([string]$Folder)
     if ([string]::IsNullOrWhiteSpace($Folder)) { throw 'Missing folder' }
     $resolved = [System.IO.Path]::GetFullPath($Folder)
-    $docs = [Environment]::GetFolderPath('MyDocuments')
-    if ([string]::IsNullOrWhiteSpace($docs)) {
-        $home = [string]$env:HOME
-        if ([string]::IsNullOrWhiteSpace($home)) { $home = '/var/lib/exchangeonlineanalyzer' }
-        $docs = Join-Path $home 'Documents'
+    $docs = if (Get-Command Get-EoaDocumentsFolder -ErrorAction SilentlyContinue) {
+        Get-EoaDocumentsFolder
+    } else {
+        $d = [Environment]::GetFolderPath('MyDocuments')
+        if ([string]::IsNullOrWhiteSpace($d)) {
+            $home = [string]$env:HOME
+            if ([string]::IsNullOrWhiteSpace($home)) { $home = '/var/lib/exchangeonlineanalyzer' }
+            $d = Join-Path $home 'Documents'
+        }
+        $d
     }
     $root = [System.IO.Path]::GetFullPath((Join-Path (Join-Path $docs 'ExchangeOnlineAnalyzer') 'SecurityInvestigation'))
     if (-not $resolved.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) {
@@ -238,13 +243,14 @@ function Get-GraphAppJobPublicView {
     param([string]$LogPath)
     $deviceCode = $null
     $deviceUrl = 'https://login.microsoft.com/device'
+    $fileUrl = $null
     $message = $null
     $deviceFile = if ($LogPath) { $LogPath -replace '-last\.log$','-device.json' } else { $null }
     if ($deviceFile -and (Test-Path -LiteralPath $deviceFile)) {
         try {
             $pending = Get-Content -LiteralPath $deviceFile -Raw -ErrorAction Stop | ConvertFrom-Json
             if ($pending.user_code) { $deviceCode = [string]$pending.user_code }
-            if ($pending.verification_uri) { $deviceUrl = [string]$pending.verification_uri }
+            if ($pending.verification_uri) { $fileUrl = [string]$pending.verification_uri }
         } catch { }
     }
     if ($LogPath -and (Test-Path -LiteralPath $LogPath)) {
@@ -256,18 +262,26 @@ function Get-GraphAppJobPublicView {
         foreach ($line in $lines) {
             $text = [string]$line
             if ($text -match '(?i)Secret\s*:') { continue }
+            # 70016 / authorization_pending is the normal wait. Its error_uri is an error-catalog page, not the device login.
+            if ($text -match '(?i)authorization_pending|AADSTS70016|error_uri|error_description|"error"|error_codes') { continue }
             if ($text -match '(?i)enter the code\s+([A-Z0-9]{6,16})') {
                 $deviceCode = $Matches[1].ToUpperInvariant()
             }
             if ($text -match 'https?://\S+') {
                 $url = $Matches[0].TrimEnd('.,)')
-                if ($url -match '(?i)device|login\.microsoft') { $deviceUrl = $url }
+                if ($url -notmatch '(?i)/error(\?|$)' -and $url -match '(?i)(microsoft\.com/devicelogin|login\.microsoft\.com/device)') {
+                    $deviceUrl = $url
+                }
             }
             $trim = $text.Trim()
-            if ($trim -and $trim -notmatch '^(?i)(transcript|windows powershell|\*+|start time|end time|machine:|username:)') {
+            if ($trim -and $trim -notmatch '^(?i)(transcript|windows powershell|\*+|start time|end time|machine:|username:|ps>|>> )' -and $trim -notmatch '^[\{\}\[\]",]+$') {
                 $message = $trim
             }
         }
+    }
+    if ($fileUrl -and $fileUrl -notmatch '(?i)/error(\?|$)') { $deviceUrl = $fileUrl }
+    if (-not $message -and $deviceCode) {
+        $message = "Waiting for code $deviceCode at $deviceUrl. The app registration is created after that sign-in."
     }
     return [pscustomobject]@{
         DeviceCode = $deviceCode
@@ -524,15 +538,79 @@ function Handle-ApiRequest {
             if ($phase -ne 'followup') { $phase = 'initial' }
             return @{ ok = $true; result = (Invoke-TriageLogPlan -SettingsPath $aiSettingsPath -Ticket ([string]$Body.ticket) -Phase $phase -Folder ([string]$Body.folder)) }
         }
+        if ($Method -eq 'POST' -and $Path -eq '/api/triage/planned-pull') {
+            if (-not $Body -or [string]::IsNullOrWhiteSpace([string]$Body.mailbox)) { throw 'Missing mailbox' }
+            if ([string]::IsNullOrWhiteSpace([string]$Body.recordUid) -or [string]::IsNullOrWhiteSpace([string]$Body.login)) {
+                throw 'Choose a Keeper account for this client before the threat check.'
+            }
+            [System.Threading.Monitor]::Enter($script:TriagePullGate)
+            try {
+                if (-not (Test-TriageInvestigationRoom -Slot $script:TriageSignInSlot)) {
+                    throw 'Two ticket investigations are already running. Try again when one finishes.'
+                }
+                return @{ ok = $true; job = (Start-TriagePlannedPullJob -Request $Body) }
+            }
+            finally { [System.Threading.Monitor]::Exit($script:TriagePullGate) }
+        }
+        if ($Method -eq 'GET' -and $Path -eq '/api/triage/watcher') {
+            return @{ ok = $true; watcher = (Get-TriageWatcherSnapshot) }
+        }
+        if ($Method -eq 'POST' -and $Path -eq '/api/triage/watcher/start') {
+            $interval = 10
+            if ($Body -and $Body.intervalMinutes) { $interval = [int]$Body.intervalMinutes }
+            return @{ ok = $true; watcher = (Start-TriageWatcher -IntervalMinutes $interval) }
+        }
+        if ($Method -eq 'POST' -and $Path -eq '/api/triage/watcher/stop') {
+            return @{ ok = $true; watcher = (Stop-TriageWatcher) }
+        }
+        # The review queue only changes local state files. It never writes to Manage.
+        if ($Path -like '/api/triage/review-queue*') {
+            Import-Module (Join-Path $script:ProjectRoot 'Modules\TriageWatcher.psm1') -Force -ErrorAction Stop
+            Import-Module (Join-Path $script:ProjectRoot 'Modules\TriageReviewQueue.psm1') -Force -ErrorAction Stop
+            $watchFolder = Get-TriageWatcherFolder
+            $logCatalog = @(& (Get-Module EmailTriage | Select-Object -First 1) { Get-TriageLogPlanCatalog })
+            if ($Method -eq 'GET' -and $Path -eq '/api/triage/review-queue') {
+                $queue = Get-TriageReviewQueue -Folder $watchFolder -State (Get-TriageRequestQueryValue -RequestUrl $RequestUrl -Name 'state')
+                return @{ ok = $true; items = @($queue.items); counts = $queue.counts; folder = $watchFolder; appRecommendations = @($queue.appRecommendations) }
+            }
+            if ($Method -eq 'GET' -and $Path -eq '/api/triage/review-queue/item') {
+                return @{ ok = $true; item = (Get-TriageReviewItem -Folder $watchFolder -TicketId (Get-TriageRequestQueryValue -RequestUrl $RequestUrl -Name 'id') -Catalog $logCatalog -AiSettingsPath $aiSettingsPath -EnsureQuestions) }
+            }
+            if ($Method -eq 'POST' -and $Path -eq '/api/triage/review-queue/state') {
+                if (-not $Body) { throw 'Missing ticket and state.' }
+                return @{ ok = $true; item = (Set-TriageReviewState -Folder $watchFolder -TicketId ([string]$Body.ticketId) -State ([string]$Body.state) -Note ([string]$Body.note) -Catalog $logCatalog) }
+            }
+            if ($Method -eq 'POST' -and $Path -eq '/api/triage/review-queue/entra-signins') {
+                if (-not $Body -or $Body -is [string]) { throw 'Missing the Entra sign-in CSV.' }
+                $saved = Import-TriageReviewEntraSignIns -Folder $watchFolder -TicketId ([string]$Body.ticketId) -Csv ([string]$Body.csv) -FileName ([string]$Body.fileName)
+                return @{ ok = $true; manualSignIns = $saved }
+            }
+        }
+        if ($Method -eq 'GET' -and $Path -eq '/api/triage/planned-pull-job') {
+            $jobId = Get-TriageRequestQueryValue -RequestUrl $RequestUrl -Name 'id'
+            $job = Get-TriagePlannedPullSnapshot -JobId $jobId
+            if (-not $job) { throw 'Planned pull was not found.' }
+            return @{ ok = $true; job = $job }
+        }
         if ($Method -eq 'POST' -and $Path -eq '/api/triage/memberberry-note') {
             if (-not $Body) { throw 'Finish a review before writing the ticket note.' }
             $audience = [string]$Body.audience
             if ([string]::IsNullOrWhiteSpace($audience)) { $audience = 'all' }
-            return @{ ok = $true; result = (Invoke-TriageMemberberryNote -SettingsPath $aiSettingsPath -Review ([string]$Body.review) -Ticket ([string]$Body.ticket) -TicketNumber ([string]$Body.ticketNumber) -Company ([string]$Body.company) -Contact ([string]$Body.contact) -Audience $audience -Actions $Body.actions -Revision ([string]$Body.revision) -CurrentDrafts ([string]$Body.currentDrafts) -TechnicianName ([string]$Body.technicianName)) }
+            $mbRoot = ''
+            try {
+                Import-Module (Join-Path $script:ProjectRoot 'Modules\Settings.psm1') -Force -ErrorAction SilentlyContinue
+                $mbRoot = [string](Get-AppSettings).MemberberryPath
+            } catch { }
+            return @{ ok = $true; result = (Invoke-TriageMemberberryNote -SettingsPath $aiSettingsPath -Review ([string]$Body.review) -Ticket ([string]$Body.ticket) -TicketNumber ([string]$Body.ticketNumber) -Company ([string]$Body.company) -Contact ([string]$Body.contact) -Audience $audience -Actions $Body.actions -Revision ([string]$Body.revision) -CurrentDrafts ([string]$Body.currentDrafts) -TechnicianName ([string]$Body.technicianName) -MemberberryRoot $mbRoot) }
         }
         if ($Method -eq 'POST' -and $Path -eq '/api/triage/memberberry-save') {
             if (-not $Body) { throw 'Enter the note to add before saving.' }
-            $saved = Add-TriageMemberberryClientNote -Client ([string]$Body.client) -Note ([string]$Body.note)
+            $mbRoot = ''
+            try {
+                Import-Module (Join-Path $script:ProjectRoot 'Modules\Settings.psm1') -Force -ErrorAction SilentlyContinue
+                $mbRoot = [string](Get-AppSettings).MemberberryPath
+            } catch { }
+            $saved = Add-TriageMemberberryClientNote -Client ([string]$Body.client) -Note ([string]$Body.note) -Root $mbRoot
             return @{ ok = $true; result = $saved }
         }
         if ($Method -eq 'POST' -and $Path -eq '/api/triage/memory-save') {
@@ -833,7 +911,15 @@ function Handle-ApiRequest {
                 }
             }
             $jobId = if ($script:RequestBrowserId) { [string]$script:RequestBrowserId } else { [guid]::NewGuid().ToString('D') }
-            $outcome = Invoke-GraphAppCreateWithWcmSave -ProjectRoot $script:ProjectRoot -TenantId $tid -NoWait -JobId $jobId
+            $replace = ($Body.replace -eq $true) -or ([string]$Body.replace -eq 'true')
+            $invokeParams = @{
+                ProjectRoot = $script:ProjectRoot
+                TenantId    = $tid
+                NoWait      = $true
+                JobId       = $jobId
+            }
+            if ($replace) { $invokeParams.ReplaceExisting = $true }
+            $outcome = Invoke-GraphAppCreateWithWcmSave @invokeParams
             $script:GraphAppJob = $outcome
             $script:GraphAppJob | Add-Member -NotePropertyName UpdateExisting -NotePropertyValue $false -Force
             return @{
@@ -864,7 +950,8 @@ function Handle-ApiRequest {
                 }
             }
             $jobId = if ($script:RequestBrowserId) { [string]$script:RequestBrowserId } else { [guid]::NewGuid().ToString('D') }
-            $outcome = Invoke-GraphAppCreateWithWcmSave -ProjectRoot $script:ProjectRoot -TenantId $tid -UpdateExisting -NoWait -JobId $jobId
+            $hint = if ($Body -and $Body.loginHint) { [string]$Body.loginHint } else { '' }
+            $outcome = Invoke-GraphAppCreateWithWcmSave -ProjectRoot $script:ProjectRoot -TenantId $tid -UpdateExisting -NoWait -JobId $jobId -LoginHint $hint
             $script:GraphAppJob = $outcome
             $script:GraphAppJob | Add-Member -NotePropertyName UpdateExisting -NotePropertyValue $true -Force
             return @{
@@ -1192,6 +1279,58 @@ function Handle-ApiRequest {
         if (-not $Body -or -not $Body.path) { throw 'Missing path' }
         $opened = Open-BulkRunnerFolderInExplorer -Path ([string]$Body.path)
         return @{ ok = $true; path = $opened }
+    }
+
+    if ($Method -eq 'POST' -and ($Path -eq '/api/keeper/login' -or $Path -eq '/api/keeper/prefer')) {
+        Import-Module (Join-Path $script:ProjectRoot 'Modules\KeeperClientLogin.psm1') -Force
+        $client = if ($Body -and $Body.client) { [string]$Body.client } else { '' }
+        $uid = if ($Body -and $Body.recordUid) { [string]$Body.recordUid } else { '' }
+        if ($Path -eq '/api/keeper/login') {
+            $ticket = if ($Body -and $Body.ticket) { [string]$Body.ticket } else { '' }
+            $aiSettingsPath = Join-Path $script:ProjectRoot 'web-runner\ai-review.settings.json'
+            return Resolve-KeeperClientLogin -ClientName $client -SelectedUid $uid -TicketText $ticket -AiSettingsPath $aiSettingsPath -AskHatz
+        }
+        if (-not $client -or -not $uid) { throw 'Missing client or recordUid' }
+        try {
+            $saved = Save-KeeperClientLoginPreference -ClientName $client -RecordUid $uid
+        } catch {
+            if ($_.Exception.Message -eq 'keeper-record-not-for-client') {
+                throw 'That Keeper record is not an admin login under this client.'
+            }
+            throw 'Keeper vault could not be read.'
+        }
+        return @{ ok = $true; recordUid = [string]$saved.recordUid; title = [string]$saved.title }
+    }
+
+    if ($Method -eq 'POST' -and $Path -eq '/api/keeper/wcm') {
+        Import-Module (Join-Path $script:ProjectRoot 'Modules\KeeperClientLogin.psm1') -Force
+        $names = @()
+        if ($Body -and $Body.clients) {
+            foreach ($item in @($Body.clients)) {
+                if ($item -is [string]) { $names += $item }
+                elseif ($item.PSObject.Properties['name']) { $names += [string]$item.name }
+            }
+        }
+        try {
+            $matches = @(Resolve-KeeperWcmLogins -ClientNames $names)
+        } catch {
+            throw 'Keeper vault could not be read.'
+        }
+        return @{ matches = $matches }
+    }
+
+    if ($Method -eq 'POST' -and $Path -eq '/api/keeper/passwords') {
+        Import-Module (Join-Path $script:ProjectRoot 'Modules\KeeperClientLogin.psm1') -Force
+        $uids = @()
+        if ($Body -and $Body.recordUids) {
+            foreach ($item in @($Body.recordUids)) { $uids += [string]$item }
+        }
+        try {
+            $records = @(Get-KeeperRecordPasswords -RecordUids $uids)
+        } catch {
+            throw 'Keeper vault could not be read.'
+        }
+        return @{ records = $records }
     }
 
     if ($Method -eq 'POST' -and $Path -eq '/api/tenants') {
@@ -1833,6 +1972,338 @@ function Stop-BulkWebRunnerExisting {
 
 $script:TriageReviewJobs = @{}
 $script:TriageReviewCache = @{}
+$script:TriagePullJobs = @{}
+$script:TriagePullGate = New-Object object
+Import-Module (Join-Path $script:ProjectRoot 'Modules\TriageSignInSlot.psm1') -Force
+$script:TriageSignInSlot = New-TriageSignInSlot
+$script:TriageWatcher = $null
+
+function Get-TriagePlannedPullSnapshot {
+    param([string]$JobId)
+    if ([string]::IsNullOrWhiteSpace($JobId)) { return $null }
+    $job = $script:TriagePullJobs[$JobId]
+    if (-not $job) { return $null }
+    $sync = $job.Sync
+    if ($sync.done -and -not $job.Cleaned -and $job.PowerShell) {
+        $job.Cleaned = $true
+        try { $null = $job.PowerShell.EndInvoke($job.Handle) } catch { }
+        try { $job.PowerShell.Dispose() } catch { }
+        try { $job.Runspace.Close() } catch { }
+        try { $job.Runspace.Dispose() } catch { }
+    }
+    return @{
+        id     = $JobId
+        text   = [string]$sync.text
+        done   = [bool]$sync.done
+        error  = [string]$sync.error
+        result = $sync.result
+    }
+}
+
+function Start-TriagePlannedPullJob {
+    param($Request)
+    $id = [guid]::NewGuid().ToString('n')
+    $requestJson = ConvertTo-Json -InputObject $Request -Depth 6 -Compress
+    $modulePath = Join-Path $script:ProjectRoot 'Modules\EmailTriage.psm1'
+    $sync = [hashtable]::Synchronized(@{ text = 'Starting the planned pull.'; done = $false; error = ''; result = $null })
+    $rs = [runspacefactory]::CreateRunspace()
+    $rs.Open()
+    $ps = [powershell]::Create()
+    $ps.Runspace = $rs
+    $slot = $script:TriageSignInSlot
+    $null = $ps.AddScript({
+        param($modulePath, $requestJson, $sync, $slot)
+        Import-Module $modulePath -Force
+        Import-Module (Join-Path (Split-Path $modulePath -Parent) 'TriageSignInSlot.psm1') -Force
+        $req = $null
+        try {
+            $req = $requestJson | ConvertFrom-Json
+            $logs = @()
+            if ($req.logs) { $logs = @($req.logs | ForEach-Object { [string]$_ }) }
+            $days = 1
+            if ($req.days) { $days = [int]$req.days }
+            $onStatus = {
+                param($Text)
+                $sync.text = [string]$Text
+            }.GetNewClosure()
+            $result = Invoke-TriagePlannedLogPull -Mailbox ([string]$req.mailbox) -Days $days -Logs $logs -Note ([string]$req.note) -RecordUid ([string]$req.recordUid) -Login ([string]$req.login) -Client ([string]$req.client) -Ticket ([string]$req.ticket) -TenantId ([string]$req.tenantId) -OnStatus $onStatus -SignInSlot $slot -Company ([string]$req.client)
+            $sync.result = $result
+        }
+        catch {
+            $sync.error = $_.Exception.Message
+        }
+        finally {
+            if ($slot -and $req) {
+                try { Complete-TriageInvestigation -Slot $slot -TicketId ([string]$req.ticket) } catch { }
+            }
+            $sync.done = $true
+        }
+    }).AddArgument($modulePath).AddArgument($requestJson).AddArgument($sync).AddArgument($slot)
+    $handle = $ps.BeginInvoke()
+    $script:TriagePullJobs[$id] = @{
+        Sync       = $sync
+        PowerShell = $ps
+        Runspace   = $rs
+        Handle     = $handle
+        Cleaned    = $false
+    }
+    if ($script:TriagePullJobs.Count -gt 20) {
+        foreach ($oldId in @($script:TriagePullJobs.Keys)) {
+            $old = $script:TriagePullJobs[$oldId]
+            if ($old.Sync.done -and $oldId -ne $id) { $script:TriagePullJobs.Remove($oldId) }
+        }
+    }
+    return (Get-TriagePlannedPullSnapshot -JobId $id)
+}
+
+function Get-TriageWatcherSnapshot {
+    $tickets = @()
+    if ($script:TriageSignInSlot) { $tickets = @(Get-TriageInvestigationBoard -Slot $script:TriageSignInSlot) }
+    $watcher = $script:TriageWatcher
+    if (-not $watcher) {
+        return @{ running = $false; stopping = $false; text = 'The ticket watcher is off.'; lastPoll = ''; folder = ''; intervalMinutes = 0; results = @(); tickets = $tickets; namedTicketIds = @() }
+    }
+    $sync = $watcher.Sync
+    if ($sync.done -and -not $watcher.Cleaned) {
+        $watcher.Cleaned = $true
+        try { $null = $watcher.PowerShell.EndInvoke($watcher.Handle) } catch { }
+        try { $watcher.PowerShell.Dispose() } catch { }
+        try { $watcher.Runspace.Close() } catch { }
+        try { $watcher.Runspace.Dispose() } catch { }
+    }
+    return @{
+        running         = -not [bool]$sync.done
+        stopping        = ([bool]$sync.stop -and -not [bool]$sync.done)
+        text            = [string]$sync.text
+        lastPoll        = [string]$sync.lastPoll
+        folder          = [string]$sync.folder
+        intervalMinutes = [int]$sync.interval
+        results         = $sync.results.ToArray()
+        tickets         = $tickets
+        namedTicketIds  = @($sync.namedTicketIds)
+    }
+}
+
+# The watcher only lists and reads Manage tickets. It never claims, assigns, changes status, or posts.
+function Start-TriageWatcher {
+    param([int]$IntervalMinutes = 10)
+    if ($script:TriageWatcher -and -not $script:TriageWatcher.Sync.done) { return (Get-TriageWatcherSnapshot) }
+    $IntervalMinutes = [Math]::Max(2, [Math]::Min(120, $IntervalMinutes))
+    $results = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
+    if ($script:TriageWatcher) { $results = $script:TriageWatcher.Sync.results }
+    $sync = [hashtable]::Synchronized(@{
+            text = 'Starting the ticket watcher.'; done = $false; stop = $false; pulling = $false
+            lastPoll = ''; folder = ''; interval = $IntervalMinutes; results = $results
+            namedTicketIds = [System.Collections.ArrayList]::Synchronized((New-Object System.Collections.ArrayList))
+            jobs = [hashtable]::Synchronized(@{})
+        })
+    $rs = [runspacefactory]::CreateRunspace()
+    $rs.Open()
+    $ps = [powershell]::Create()
+    $ps.Runspace = $rs
+    $null = $ps.AddScript({
+            param($projectRoot, $sync, $pullJobs, $gate, $slot)
+            try {
+                $modules = Join-Path $projectRoot 'Modules'
+                Import-Module (Join-Path $modules 'Settings.psm1') -Force -ErrorAction SilentlyContinue
+                Import-Module (Join-Path $modules 'ConnectWiseManage.psm1') -Force
+                Import-Module (Join-Path $modules 'EmailTriage.psm1') -Force
+                Import-Module (Join-Path $modules 'KeeperClientLogin.psm1') -Force
+                Import-Module (Join-Path $modules 'McpLogCase.psm1') -Force
+                Import-Module (Join-Path $modules 'TriageWatcher.psm1') -Force
+                Import-Module (Join-Path $modules 'TriageSignInSlot.psm1') -Force
+                $aiSettings = Join-Path $projectRoot 'web-runner\ai-review.settings.json'
+                $folder = Get-TriageWatcherFolder
+                $sync.folder = $folder
+                $rerunBefore = [datetime]::MinValue
+                $stamp = Join-Path $projectRoot 'web-runner\watcher-rerun.before'
+                if (Test-Path -LiteralPath $stamp) {
+                    $raw = (Get-Content -LiteralPath $stamp -Raw -ErrorAction SilentlyContinue)
+                    Remove-Item -LiteralPath $stamp -Force -ErrorAction SilentlyContinue
+                    $dto = [datetimeoffset]::MinValue
+                    if ([datetimeoffset]::TryParse(([string]$raw).Trim(), [ref]$dto)) { $rerunBefore = $dto.UtcDateTime }
+                }
+                $steps = @{
+                    Queue         = { Get-ConnectWiseManageSecurityQueue }
+                    Ticket        = { param($Id) Get-ConnectWiseManageServiceTicketText -TicketId $Id }
+                    Keeper        = { param($Client, $Text) Resolve-KeeperClientLogin -ClientName $Client -TicketText $Text -AiSettingsPath $aiSettings -AskHatz }.GetNewClosure()
+                    Plan          = { param($Text) Invoke-TriageLogPlan -SettingsPath $aiSettings -Ticket $Text -Phase initial }.GetNewClosure()
+                    Pull          = {
+                        param($Req)
+                        $onStatus = { param($Text) $sync.text = ('Ticket {0}: {1}' -f $Req.ticket, $Text) }.GetNewClosure()
+                        Invoke-TriagePlannedLogPull -Mailbox $Req.mailbox -Days $Req.days -Logs $Req.logs -Note $Req.note -RecordUid $Req.recordUid -Login $Req.login -Client $Req.client -Ticket $Req.ticket -TenantId $Req.tenantId -OnStatus $onStatus -SignInSlot $slot -Company ([string]$Req.client)
+                    }.GetNewClosure()
+                    Review        = { param($Facts) Invoke-TriageBecReview -SettingsPath $aiSettings -Facts $Facts }.GetNewClosure()
+                    Questions     = {
+                        param($Req)
+                        Invoke-TriageClientQuestions -SettingsPath $aiSettings -Company $Req.company -Summary $Req.summary -Mailbox $Req.mailbox -Ticket $Req.ticket -Review $Req.review -Contact $Req.contact -TicketNumber $Req.ticketId -Verdict $Req.verdict
+                    }.GetNewClosure()
+                    Inventory     = {
+                        param($Company, $Text, $Contact)
+                        Get-TriageLiongardWorkstationNote -Company $Company -Text $Text -Contact $Contact
+                    }
+                    AlreadyPulled = {
+                        param($Id)
+                        try {
+                            $settings = Read-McpLogSettings
+                            if (-not $settings -or -not $settings.url -or -not $settings.token) { return $false }
+                            $found = Invoke-McpLogTool -Url $settings.url -Token $settings.token -Name 'log_find' -Arguments @{ query = $Id }
+                            foreach ($match in $found.matches) {
+                                if ([string]$match.case -like ('*_Ticket_{0}' -f $Id)) { return $true }
+                            }
+                        } catch { }
+                        return $false
+                    }
+                    BeginPull     = {
+                        param($TicketId)
+                        [System.Threading.Monitor]::Enter($slot.BoardLock)
+                        try {
+                            foreach ($row in @(Get-TriageInvestigationBoard -Slot $slot)) {
+                                if ($row.phase -ne 'waiting-for-signin') { continue }
+                                $hasJob = $sync.jobs -and $sync.jobs.ContainsKey([string]$row.ticketId)
+                                if (-not $hasJob) { Complete-TriageInvestigation -Slot $slot -TicketId $row.ticketId }
+                            }
+                            if (-not (Test-TriageInvestigationRoom -Slot $slot)) { return $false }
+                            $sync.pulling = $true
+                            return $true
+                        }
+                        finally { [System.Threading.Monitor]::Exit($slot.BoardLock) }
+                    }.GetNewClosure()
+                    EndPull       = { $sync.pulling = $false }.GetNewClosure()
+                    NamedTicketIds = { @($sync.namedTicketIds) }.GetNewClosure()
+                    AlreadyActive  = {
+                        param($TicketId)
+                        $id = ([string]$TicketId -replace '\D', '')
+                        foreach ($row in @(Get-TriageInvestigationBoard -Slot $slot)) {
+                            if ($row.ticketId -ne $id) { continue }
+                            # A cap rejection leaves this phase and no runspace. The next pass may start it.
+                            if ($row.phase -eq 'waiting-for-signin' -and -not ($sync.jobs -and $sync.jobs.ContainsKey($id))) { return $false }
+                            return $true
+                        }
+                        return $false
+                    }.GetNewClosure()
+                    SetPhase = {
+                        param($TicketId, $Company, $Phase, $Detail)
+                        Set-TriageInvestigationPhase -Slot $slot -TicketId $TicketId -Company $Company -Phase $Phase -Detail $Detail
+                    }.GetNewClosure()
+                    StartTicket = {
+                        param($Work)
+                        Set-TriageInvestigationPhase -Slot $slot -TicketId $Work.TicketId -Company $Work.Company -Phase 'reading' -Detail 'Reading the ticket.'
+                        $rs = [runspacefactory]::CreateRunspace()
+                        $rs.Open()
+                        $ps = [powershell]::Create()
+                        $ps.Runspace = $rs
+                        $null = $ps.AddScript({
+                                param($ProjectRoot, $Work, $Slot, $Sync)
+                                try {
+                                    $modules = Join-Path $ProjectRoot 'Modules'
+                                    Import-Module (Join-Path $modules 'Settings.psm1') -Force -ErrorAction SilentlyContinue
+                                    Import-Module (Join-Path $modules 'ConnectWiseManage.psm1') -Force
+                                    Import-Module (Join-Path $modules 'EmailTriage.psm1') -Force
+                                    Import-Module (Join-Path $modules 'KeeperClientLogin.psm1') -Force
+                                    Import-Module (Join-Path $modules 'TriageWatcher.psm1') -Force
+                                    Import-Module (Join-Path $modules 'TriageSignInSlot.psm1') -Force
+                                    $aiSettings = Join-Path $ProjectRoot 'web-runner\ai-review.settings.json'
+                                    $folder = Get-TriageWatcherFolder
+                                    $steps = @{
+                                        Ticket  = { param($Id) Get-ConnectWiseManageServiceTicketText -TicketId $Id }
+                                        Keeper  = { param($Client, $Text) Resolve-KeeperClientLogin -ClientName $Client -TicketText $Text -AiSettingsPath $aiSettings -AskHatz }.GetNewClosure()
+                                        Plan    = { param($Text) $Work.Plan }.GetNewClosure()
+                                        Pull    = {
+                                            param($Req)
+                                            $onStatus = { param($Text) $Sync.text = ('Ticket {0}: {1}' -f $Req.ticket, $Text) }.GetNewClosure()
+                                            Invoke-TriagePlannedLogPull -Mailbox $Req.mailbox -Days $Req.days -Logs $Req.logs -Note $Req.note -RecordUid $Req.recordUid -Login $Req.login -Client $Req.client -Ticket $Req.ticket -TenantId $Req.tenantId -OnStatus $onStatus -SignInSlot $Slot -Company ([string]$Req.client)
+                                        }.GetNewClosure()
+                                        Review  = { param($Facts) Set-TriageInvestigationPhase -Slot $Slot -TicketId $Work.TicketId -Company $Work.Company -Phase 'reviewing' -Detail 'Running the review.'; Invoke-TriageBecReview -SettingsPath $aiSettings -Facts $Facts }.GetNewClosure()
+                                        Questions = {
+                                            param($Req)
+                                            Invoke-TriageClientQuestions -SettingsPath $aiSettings -Company $Req.company -Summary $Req.summary -Mailbox $Req.mailbox -Ticket $Req.ticket -Review $Req.review -Contact $Req.contact -TicketNumber $Req.ticketId -Verdict $Req.verdict
+                                        }.GetNewClosure()
+                                        Inventory = { param($Company, $Text, $Contact) Get-TriageLiongardWorkstationNote -Company $Company -Text $Text -Contact $Contact }
+                                    }
+                                    $result = Invoke-TriageWatcherTicket -Row $Work.Row -Steps $steps -Mailbox $Work.Mailbox -Plan $Work.Plan
+                                    [void](Save-TriageWatcherResult -Folder $folder -Result $result)
+                                }
+                                catch {
+                                    $Sync.text = ('Ticket {0} stopped: {1}' -f $Work.TicketId, $_.Exception.Message)
+                                }
+                                finally {
+                                    Complete-TriageInvestigation -Slot $Slot -TicketId $Work.TicketId
+                                    if (-not @(Get-TriageInvestigationBoard -Slot $Slot).Count) { $Sync.pulling = $false }
+                                }
+                            }).AddArgument($projectRoot).AddArgument($Work).AddArgument($slot).AddArgument($sync)
+                        $handle = $ps.BeginInvoke()
+                        # Keep the handle alive until this ticket's script finishes.
+                        if (-not $sync.jobs) { $sync.jobs = [hashtable]::Synchronized(@{}) }
+                        $sync.jobs[$Work.TicketId] = @{ PowerShell = $ps; Runspace = $rs; Handle = $handle }
+                    }.GetNewClosure()
+                }
+                $onStatus = { param($Text) $sync.text = $Text }.GetNewClosure()
+                $shouldStop = { [bool]$sync.stop }.GetNewClosure()
+                while (-not $sync.stop) {
+                    if ($sync.jobs) {
+                        foreach ($jobId in @($sync.jobs.Keys)) {
+                            $job = $sync.jobs[$jobId]
+                            if (-not $job -or -not $job.Handle -or -not $job.Handle.IsCompleted) { continue }
+                            try { $null = $job.PowerShell.EndInvoke($job.Handle) } catch { }
+                            try { $job.PowerShell.Dispose() } catch { }
+                            try { $job.Runspace.Close() } catch { }
+                            try { $job.Runspace.Dispose() } catch { }
+                            [void]$sync.jobs.Remove($jobId)
+                        }
+                    }
+                    foreach ($row in @(Get-TriageInvestigationBoard -Slot $slot)) {
+                        if ($row.phase -ne 'waiting-for-signin') { continue }
+                        if ($sync.jobs -and $sync.jobs.ContainsKey([string]$row.ticketId)) { continue }
+                        Complete-TriageInvestigation -Slot $slot -TicketId $row.ticketId
+                    }
+                    $sync.text = 'Checking the Security board.'
+                    try {
+                        $cycle = Invoke-TriageWatcherCycle -Folder $folder -Steps $steps -MaxTickets 2 -OnStatus $onStatus -ShouldStop $shouldStop -RerunBefore $rerunBefore
+                        $rerunBefore = [datetime]::MinValue
+                        foreach ($item in $cycle.Results) {
+                            $sync.results.Insert(0, $item)
+                            while ($sync.results.Count -gt 20) { $sync.results.RemoveAt($sync.results.Count - 1) }
+                        }
+                        $sync.lastPoll = (Get-Date).ToString('o')
+                        $wait = if ($cycle.Waiting) { ' Another planned pull was running, so the next ticket waits.' } else { '' }
+                        $sync.text = ('Checked {0} Security ticket(s): {1} new Microsoft 365 or email ticket(s), {2} handled.{3} Next check in {4} minute(s).' -f $cycle.Checked, $cycle.Eligible, $cycle.Results.Count, $wait, $sync.interval)
+                    }
+                    catch {
+                        $sync.lastPoll = (Get-Date).ToString('o')
+                        $sync.text = ('The last check failed: {0}' -f $_.Exception.Message)
+                    }
+                    $wake = (Get-Date).AddMinutes([int]$sync.interval)
+                    while (-not $sync.stop -and (Get-Date) -lt $wake) { Start-Sleep -Seconds 2 }
+                }
+                $sync.text = 'The ticket watcher stopped.'
+            }
+            catch {
+                $sync.text = ('The ticket watcher stopped: {0}' -f $_.Exception.Message)
+            }
+            finally {
+                $sync.pulling = $false
+                $sync.done = $true
+            }
+        }).AddArgument($script:ProjectRoot).AddArgument($sync).AddArgument($script:TriagePullJobs).AddArgument($script:TriagePullGate).AddArgument($script:TriageSignInSlot)
+    $handle = $ps.BeginInvoke()
+    $script:TriageWatcher = @{
+        Sync       = $sync
+        PowerShell = $ps
+        Runspace   = $rs
+        Handle     = $handle
+        Cleaned    = $false
+    }
+    return (Get-TriageWatcherSnapshot)
+}
+
+function Stop-TriageWatcher {
+    if ($script:TriageWatcher -and -not $script:TriageWatcher.Sync.done) {
+        $script:TriageWatcher.Sync.stop = $true
+        $script:TriageWatcher.Sync.text = 'Stopping after the current step. A new sign-in will not start.'
+    }
+    return (Get-TriageWatcherSnapshot)
+}
 
 function Get-TriageFactsCacheKey {
     param($Facts)

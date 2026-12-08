@@ -1366,35 +1366,67 @@ function factsFor(mailbox, audit, windowNote) {
   });
   const facts = {
     mailbox,
-    rules,
-    forwards,
-    delegates,
     ticketNumber: state.ticket ? String(state.ticket.ticketId || '') : '',
     ticket: (state.ticket && state.ticket.ticketContent) || '',
     company: (state.ticket && state.ticket.companyName) || '',
-    authMethods: asArray(mem.authMethods),
-    devices: asArray(mem.devices),
-    intune: asArray(mem.intune),
-    oauth: asArray(mem.oauth),
-    roles: asArray(mem.roles),
-    mobile: asArray(mem.mobile),
   };
+  // A list missing from state.memory was not pulled. The review brief writes it as not collected, not none.
+  if (mem.rules !== undefined) facts.rules = rules;
+  if (mem.mailbox !== undefined) {
+    facts.forwards = forwards;
+    facts.delegates = delegates;
+  }
+  ['authMethods', 'devices', 'intune', 'oauth', 'roles', 'mobile'].forEach((key) => {
+    if (mem[key] !== undefined) facts[key] = asArray(mem[key]);
+  });
+  let auditApps = false;
   if (audit) {
-    facts.mfaPosture = audit.MfaPosture || audit.mfaPosture || null;
-    facts.messageTrace = asArray(audit.MessageTrace || audit.messageTrace);
+    const mcpCase = audit.McpCase || audit.mcpCase;
+    const useMcp = Boolean(audit.useMcpLogs || audit.UseMcpLogs || mcpCase);
+    // A planned pull returns every list, so only the logs it downloaded count as checked.
+    const collectedRaw = audit.collectedLogs || audit.CollectedLogs;
+    const pulled = (log) => collectedRaw == null || asArray(collectedRaw).includes(log);
+    const has = (a, b) => Object.prototype.hasOwnProperty.call(audit, a) || Object.prototype.hasOwnProperty.call(audit, b);
+    if (audit.MfaPosture || audit.mfaPosture) facts.mfaPosture = audit.MfaPosture || audit.mfaPosture;
+    const customError = (fact, a, b) => {
+      const text = audit[a] || audit[b];
+      if (text) facts[fact] = String(text);
+    };
+    const customList = (fact, a, b) => {
+      if (Object.prototype.hasOwnProperty.call(audit, a) && audit[a] != null) facts[fact] = asArray(audit[a]);
+      else if (Object.prototype.hasOwnProperty.call(audit, b) && audit[b] != null) facts[fact] = asArray(audit[b]);
+    };
+    customError('mfaPostureError', 'MfaPostureError', 'mfaPostureError');
+    customList('securityGroups', 'SecurityGroups', 'securityGroups');
+    customError('securityGroupsError', 'SecurityGroupsError', 'securityGroupsError');
+    customList('conditionalAccessPolicies', 'ConditionalAccessPolicies', 'conditionalAccessPolicies');
+    customError('conditionalAccessError', 'ConditionalAccessError', 'conditionalAccessError');
+    customList('directoryAudits', 'DirectoryAudits', 'directoryAudits');
+    customError('directoryAuditsError', 'DirectoryAuditsError', 'directoryAuditsError');
     if (Object.prototype.hasOwnProperty.call(audit, 'ReportedMessages') || Object.prototype.hasOwnProperty.call(audit, 'reportedMessages')) {
       facts.reportedMessages = asArray(audit.ReportedMessages || audit.reportedMessages);
     }
-    facts.ual = asArray(audit.Ual || audit.ual);
-    if (Object.prototype.hasOwnProperty.call(audit, 'Dlp') || Object.prototype.hasOwnProperty.call(audit, 'dlp')) facts.dlp = asArray(audit.Dlp || audit.dlp);
-    if (Object.prototype.hasOwnProperty.call(audit, 'Files') || Object.prototype.hasOwnProperty.call(audit, 'files')) facts.files = asArray(audit.Files || audit.files);
-    if (Object.prototype.hasOwnProperty.call(audit, 'Sharing') || Object.prototype.hasOwnProperty.call(audit, 'sharing')) facts.sharing = asArray(audit.Sharing || audit.sharing);
-    if (Object.prototype.hasOwnProperty.call(audit, 'Alerts') || Object.prototype.hasOwnProperty.call(audit, 'alerts')) facts.alerts = asArray(audit.Alerts || audit.alerts);
-    facts.signIns = asArray(audit.SignIns || audit.signIns);
-    facts.apps = asArray(audit.Apps || audit.apps);
-    if (Object.prototype.hasOwnProperty.call(audit, 'Blasts') || Object.prototype.hasOwnProperty.call(audit, 'blasts')) facts.blasts = asArray(audit.Blasts || audit.blasts);
+    if (has('Dlp', 'dlp') && pulled('dlp')) facts.dlp = asArray(audit.Dlp || audit.dlp);
+    if (has('Files', 'files') && pulled('files')) facts.files = asArray(audit.Files || audit.files);
+    if (has('Sharing', 'sharing') && pulled('sharing')) facts.sharing = asArray(audit.Sharing || audit.sharing);
+    if (has('Alerts', 'alerts') && pulled('alerts')) facts.alerts = asArray(audit.Alerts || audit.alerts);
+    auditApps = has('Apps', 'apps') && pulled('apps');
+    if (auditApps) facts.apps = asArray(audit.Apps || audit.apps);
+    if (has('Blasts', 'blasts') && pulled('trace')) facts.blasts = asArray(audit.Blasts || audit.blasts);
+    if (facts.rules === undefined && has('InboxRules', 'inboxRules') && pulled('rules')) facts.rules = asArray(audit.InboxRules || audit.inboxRules);
+    if (facts.forwards === undefined && has('Forwards', 'forwards') && pulled('forwarding')) facts.forwards = asArray(audit.Forwards || audit.forwards);
     facts.pullNotes = asArray(audit.PullNotes || audit.pullNotes);
     if (audit.Days || audit.days) facts.windowDays = audit.Days || audit.days;
+    if (mcpCase) facts.mcpCase = String(mcpCase);
+    if (useMcp) {
+      facts.useMcpLogs = true;
+      facts.logPlanNote = String(audit.logPlanNote || audit.LogPlanNote || (state.logPlan && (state.logPlan.note || state.logPlan.Note)) || '');
+      facts.mcpSources = asArray(audit.mcpSources || audit.McpSources);
+    } else {
+      facts.messageTrace = asArray(audit.MessageTrace || audit.messageTrace);
+      facts.ual = asArray(audit.Ual || audit.ual);
+      facts.signIns = asArray(audit.SignIns || audit.signIns);
+    }
   }
   const startIso = state.windowStart || '';
   const apps = [];
@@ -1414,9 +1446,9 @@ function factsFor(mailbox, audit, windowNote) {
   };
   asArray(facts.apps).forEach((app) => addApp(app, true));
   asArray(mem.apps).forEach((app) => addApp(app, false));
-  facts.apps = apps.slice(0, 25);
+  if (auditApps || mem.apps !== undefined) facts.apps = apps.slice(0, 25);
   const risky = /redirect|forward|delete|drop|bcc|blind|connector|route|reject|quarantine/i;
-  facts.transport = asArray(mem.transport).filter((rule) => {
+  if (mem.transport !== undefined) facts.transport = asArray(mem.transport).filter((rule) => {
     const when = inWindow(rule.WhenChanged || rule.whenChanged || '', startIso);
     const text = `${rule.Name || ''} ${rule.Description || ''}`;
     return when !== false || risky.test(text);
@@ -1427,7 +1459,7 @@ function factsFor(mailbox, audit, windowNote) {
     whenChanged: rule.WhenChanged || rule.whenChanged || '',
     description: String(rule.Description || '').slice(0, 180),
   }));
-  facts.connectors = asArray(mem.connectors).filter((row) => {
+  if (mem.connectors !== undefined) facts.connectors = asArray(mem.connectors).filter((row) => {
     const when = inWindow(row.WhenCreated || row.whenCreated || '', startIso);
     const outbound = String(row.Direction || '').toLowerCase() === 'outbound';
     const enabled = row.Enabled === true || row.Enabled === 'True';
@@ -1486,6 +1518,14 @@ function mergeAudit(prior, next, logs) {
   });
   copy.Days = next.Days || next.days || prior.Days;
   copy.PullNotes = [...asArray(prior.PullNotes || prior.pullNotes), ...asArray(next.PullNotes || next.pullNotes)];
+  copy.useMcpLogs = true;
+  copy.mcpSources = [...new Set([...asArray(prior.mcpSources || prior.McpSources), ...asArray(next.mcpSources || next.McpSources)])];
+  const priorLogs = prior.collectedLogs || prior.CollectedLogs;
+  if (priorLogs != null) copy.collectedLogs = [...new Set([...asArray(priorLogs), ...asArray(next.collectedLogs || next.CollectedLogs)])];
+  const mcpCase = next.McpCase || next.mcpCase || prior.McpCase || prior.mcpCase;
+  if (mcpCase) copy.McpCase = mcpCase;
+  const planNote = next.logPlanNote || next.LogPlanNote || prior.logPlanNote || prior.LogPlanNote;
+  if (planNote) copy.logPlanNote = planNote;
   return copy;
 }
 
@@ -1495,12 +1535,77 @@ function auditFailed(audit) {
     .some((key) => Object.prototype.hasOwnProperty.call(audit, key));
 }
 
+function planSpan(days) {
+  const count = Math.max(1, Math.min(90, parseInt(days, 10) || 1));
+  const end = new Date();
+  const start = new Date(end.getTime() - count * 24 * 60 * 60 * 1000);
+  return { days: count, start: start.toISOString(), end: end.toISOString() };
+}
+
+async function requestHunterLogPlan(ticket) {
+  const data = await api('/api/triage/log-plan', {
+    method: 'POST',
+    body: JSON.stringify({ ticket, phase: 'initial' }),
+  }, 120000);
+  return data.result || null;
+}
+
+async function waitPlannedPull(jobId) {
+  const began = Date.now();
+  let last = '';
+  while (Date.now() - began < 600000) {
+    const data = await api(`/api/triage/planned-pull-job?id=${encodeURIComponent(jobId)}`, {}, 20000);
+    const job = data.job || {};
+    if (job.text && job.text !== last) {
+      last = job.text;
+      setStatus('scanStatus', job.text);
+    }
+    if (job.done) {
+      if (job.error) throw new Error(job.error);
+      return job.result || {};
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+  throw new Error('The planned log pull timed out.');
+}
+
+async function pullPlanned(mailbox, span, logs, note) {
+  const keeper = state.keeper;
+  if (!keeper || !keeper.recordUid || !keeper.login) {
+    throw new Error('Choose a Keeper account for this client before the threat check.');
+  }
+  const tenant = selectedTenant();
+  const started = await api('/api/triage/planned-pull', {
+    method: 'POST',
+    body: JSON.stringify({
+      mailbox,
+      days: span.days,
+      logs: asArray(logs),
+      note: note || '',
+      recordUid: keeper.recordUid,
+      login: keeper.login,
+      client: keeper.client || (state.ticket && state.ticket.companyName) || '',
+      ticket: state.ticket ? String(state.ticket.ticketId || '') : '',
+      tenantId: (tenant && tenant.exoTenantId) || '',
+    }),
+  }, 30000);
+  const jobId = started && started.job && started.job.id;
+  if (!jobId) throw new Error('The planned log pull did not start.');
+  const data = await waitPlannedPull(jobId);
+  state.blasts = asArray(data.Blasts || data.blasts);
+  data.useMcpLogs = true;
+  return data;
+}
+
 async function pullAudit(clientNumber, mailbox, span, logs, lead) {
   const named = Array.isArray(logs) ? logs.filter((name) => REPULL_LOGS.includes(name)) : [];
   const extra = named.length ? `|LOGS:${named.join(',')}` : '';
   const from = (!named.length && lead && lead.senders && lead.senders.length) ? `|FROM:${lead.senders.join(',')}` : '';
   const subject = (!named.length && from && lead.subject) ? `|SUBJECT:${lead.subject}` : '';
-  const cmd = `REMEDIATE_BEC_AUDIT|USER:${mailbox}|START:${span.start}|END:${span.end}${extra}${from}${subject}`;
+  const ticket = state.ticket ? String(state.ticket.ticketId || '').replace(/\D/g, '') : '';
+  const client = state.ticket ? String(state.ticket.companyName || '').replace(/[|\r\n]/g, ' ').trim() : '';
+  const mcp = `${ticket ? `|TICKET:${ticket}` : ''}${client ? `|CLIENT:${client}` : ''}`;
+  const cmd = `REMEDIATE_BEC_AUDIT|USER:${mailbox}|START:${span.start}|END:${span.end}${extra}${from}${subject}${mcp}`;
   const label = named.length ? `Pulling ${named.join(', ')}` : 'Pulling message trace, audit, DLP, alerts, and sign-ins';
   const final = await cachedCommand(clientNumber, cmd, label, 300);
   const parsed = parsePayload(final || '');
@@ -1668,7 +1773,9 @@ async function reviewWithFollowUps(clientNumber, mailbox, audit, span) {
   const windowNote = span.hadTime
     ? `Ticket time was read as ${tz}. This pull is ${span.days} days, ${formatLocal(span.start)} through ${formatLocal(span.end)} ${tz}. Log times below are ${tz}.`
     : `No event time was found. This pull is the last ${span.days} days, ${formatLocal(span.start)} through ${formatLocal(span.end)} ${tz}. Log times below are ${tz}.`;
-  setStatus('scanStatus', 'Writing the threat review…');
+  setStatus('scanStatus', (audit && (audit.McpCase || audit.mcpCase))
+    ? `Logs are in MCP case ${audit.McpCase || audit.mcpCase}. Writing the Hatz review…`
+    : 'Writing the threat review…');
   let review = await requestReview(mailbox, audit, windowNote);
   showReview(review);
   const seen = new Set();
@@ -1694,8 +1801,8 @@ async function reviewWithFollowUps(clientNumber, mailbox, audit, span) {
     };
     setStatus('scanStatus', `The investigation needs ${repullLabel(logs)} going back ${longer} days. Pulling those logs…`);
     let next = null;
-    try { next = await pullAudit(clientNumber, mailbox, again, logs); }
-    catch (e) { next = { PullNotes: [e.message], Days: longer }; }
+    try { next = await pullPlanned(mailbox, again, logs, followUpNote(again, logs)); }
+    catch (e) { next = { PullNotes: [e.message], Days: longer, useMcpLogs: true }; }
     audit = logs.length ? mergeAudit(audit, next, logs) : next;
     state.audit = audit;
     if (!logs.length) state.windowStart = again.start;
@@ -1713,13 +1820,17 @@ async function runScan() {
   const tenant = selectedTenant();
   if (!state.ticket) throw new Error('Choose a ticket first.');
   if (!mailbox) throw new Error('Enter the mailbox to check.');
-  if (!tenant) throw new Error('Add a tenant below and sign in to Exchange and Graph.');
-  if (!tenant.graphAuthenticated && !tenant.exchangeAuthenticated) {
-    throw new Error('Sign in with Exchange Auth, then Graph Auth, before the check.');
+  if (!tenant) throw new Error('Add a tenant below before the check.');
+  const clientName = String(state.ticket.companyName || '').replace(/[|\r\n]/g, ' ').trim();
+  const keeper = await resolveKeeperForHunter(clientName);
+  if (!keeper || !keeper.recordUid || !keeper.login) {
+    throw new Error('Choose a Keeper account for this client before the threat check.');
   }
+  state.keeper = { ...keeper, client: keeper.client || clientName };
   state.pendingRepull = null;
   state.audit = null;
   state.span = null;
+  state.logPlan = null;
   $('btnRepull').hidden = true;
   $('btnReviewAgain').hidden = true;
   $('notesCard').hidden = true;
@@ -1734,20 +1845,22 @@ async function runScan() {
   showOutput('ticket', { keepSetup: true });
   const clientNumber = tenant.clientNumber;
   await claimTicket();
-  await ensureWorker(clientNumber);
-  await pullLists(clientNumber, mailbox, tenant);
-  const span = windowFromTicket(state.ticket.ticketContent || '');
+  setStatus('scanStatus', 'Asking which logs this ticket needs…');
+  const plan = await requestHunterLogPlan(state.ticket.ticketContent || '');
+  state.logPlan = plan;
+  const ticketWindow = windowFromTicket(state.ticket.ticketContent || '');
+  const span = planSpan(plan && (plan.days || plan.Days));
+  span.hadTime = ticketWindow.hadTime;
   state.windowStart = span.start;
-  setStatus('scanStatus', `Threat check for ${mailbox}, last ${span.days} day(s)…`);
-  let audit = null;
-  const lead = reportedLead(mailbox);
-  try { audit = await pullAudit(clientNumber, mailbox, span, null, lead); }
-  catch (e) { audit = { PullNotes: [e.message], Days: span.days }; }
-  if (auditFailed(audit)) {
-    setStatus('scanStatus', 'Audit logs were not collected. Pulling them again…');
-    try { audit = await pullAudit(clientNumber, mailbox, span, null, lead); }
-    catch (e) { audit = { PullNotes: [e.message], Days: span.days }; }
+  if (tenant.exchangeAuthenticated || tenant.graphAuthenticated) {
+    await ensureWorker(clientNumber);
+    await pullLists(clientNumber, mailbox, tenant);
   }
+  const named = asArray(plan && (plan.logs || plan.Logs));
+  setStatus('scanStatus', `Threat check for ${mailbox}, planned ${span.days} day(s)…`);
+  let audit = null;
+  try { audit = await pullPlanned(mailbox, span, named, (plan && (plan.note || plan.Note)) || ''); }
+  catch (e) { audit = { PullNotes: [e.message], Days: span.days, useMcpLogs: true, logPlanNote: (plan && (plan.note || plan.Note)) || '' }; }
   state.audit = audit;
   state.span = span;
   await reviewWithFollowUps(clientNumber, mailbox, audit, span);
@@ -1774,14 +1887,15 @@ async function runRepull() {
     end: new Date().toISOString(),
     hadTime: true,
   };
-  await ensureWorker(tenant.clientNumber);
   let next = null;
-  try { next = await pullAudit(tenant.clientNumber, mailbox, again, pending.logs); }
-  catch (e) { next = { PullNotes: [e.message], Days: pending.days }; }
+  try { next = await pullPlanned(mailbox, again, pending.logs, followUpNote(again, pending.logs)); }
+  catch (e) { next = { PullNotes: [e.message], Days: pending.days, useMcpLogs: true }; }
   const audit = pending.logs.length ? mergeAudit(state.audit, next, pending.logs) : next;
   state.audit = audit;
   if (!pending.logs.length) state.windowStart = again.start;
-  setStatus('scanStatus', 'Writing the threat review…');
+  setStatus('scanStatus', (audit && (audit.McpCase || audit.mcpCase))
+    ? `Logs are in MCP case ${audit.McpCase || audit.mcpCase}. Writing the Hatz review…`
+    : 'Writing the threat review…');
   const review = await requestReview(mailbox, audit, followUpNote(again, pending.logs));
   showReview(review);
   const more = parseInt(review.repullDays, 10) || 0;
@@ -2201,19 +2315,139 @@ async function runAuthCommand(clientNumber, command, successPrefix, failPrefix, 
   throw new Error(`${label} timed out. Finish the sign-in window, then try again.`);
 }
 
+let keeperPage = null;
+
+function keeperList(data) {
+  if (!data || data.choices == null) return [];
+  return Array.isArray(data.choices) ? data.choices : [data.choices];
+}
+
+function keeperSuffix(account) {
+  if (!account || !account.recordUid) return '';
+  const login = String(account.login || '').trim();
+  const client = String(account.client || '').replace(/[|\r\n]/g, ' ').trim();
+  let suffix = `|KEEPER_UID:${account.recordUid}`;
+  if (/^[^@\s|]+@[^@\s|]+\.[^@\s|]+$/.test(login)) suffix += `|KEEPER_UPN:${login}`;
+  if (client) suffix += `|CLIENT:${client}`;
+  return suffix;
+}
+
+function keeperLabel(account) {
+  const names = {
+    remembered: 'saved Keeper account',
+    'river-run': 'River Run account',
+    'global-admin': 'Global Admin account',
+    chosen: 'chosen Keeper account',
+  };
+  const kindNames = {
+    'river-run': 'River Run',
+    'global-admin': 'Global Admin',
+    'break-glass': 'Break-glass',
+    m365: 'Microsoft 365',
+  };
+  const kind = kindNames[account.kind] || names[account.source] || 'Keeper';
+  const login = String(account.login || '').trim();
+  const email = /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(login);
+  let who = login || 'no username stored';
+  if (login && !email) who += ' (not a Microsoft email)';
+  return `${kind}: ${who}${account.title ? ` — ${account.title}` : ''}`;
+}
+
+function chooseKeeperAccount(data, client) {
+  const choices = keeperList(data);
+  return new Promise((resolve) => {
+    const sel = $('keeperChoice');
+    sel.innerHTML = '';
+    choices.forEach((choice) => {
+      const opt = document.createElement('option');
+      opt.value = choice.recordUid;
+      opt.textContent = keeperLabel({ ...choice, source: choice.kind });
+      sel.appendChild(opt);
+    });
+    $('keeperPick').hidden = false;
+    setStatus('authStatus', data.reason || 'Several Keeper records match this client. Choose one.');
+    const finish = (account) => {
+      $('keeperPick').hidden = true;
+      $('btnKeeperUse').onclick = null;
+      $('btnKeeperSkip').onclick = null;
+      resolve(account);
+    };
+    $('btnKeeperUse').onclick = () => {
+      const choice = choices.find((item) => item.recordUid === sel.value) || choices[0];
+      finish(choice ? { ...choice, client, source: 'chosen' } : null);
+    };
+    $('btnKeeperSkip').onclick = () => finish(null);
+  });
+}
+
+async function resolveKeeperForHunter(client) {
+  const name = String(client || '').replace(/[|\r\n]/g, ' ').trim();
+  if (!name) return null;
+  if (keeperPage && keeperPage.client === name) return keeperPage.account || null;
+  setStatus('authStatus', 'Reading Keeper for this client. The first lookup can take a couple of minutes.');
+  let data = null;
+  try {
+    data = await api('/api/keeper/login', {
+      method: 'POST',
+      body: JSON.stringify({
+        client: name,
+        ticket: String((state.ticket && state.ticket.ticketContent) || '').slice(0, 2500),
+      }),
+    }, 240000);
+  } catch (error) {
+    setStatus('authStatus', `Keeper lookup failed (${error.message}). The sign-in window will open without a saved account.`);
+    return null;
+  }
+  if (!data || data.status === 'unavailable' || data.status === 'none') {
+    if (data && data.reason) setStatus('authStatus', data.reason);
+    return null;
+  }
+  let account = null;
+  if (data.status === 'selected') account = { ...data, client: name };
+  else if (data.status === 'choose') account = await chooseKeeperAccount(data, name);
+  keeperPage = { client: name, account };
+  if (account) setStatus('authStatus', `${account.source === 'hatz' ? 'Hatz matched the' : 'Using the'} ${keeperLabel(account)}.`);
+  return account;
+}
+
+async function rememberKeeper(account) {
+  if (!account || !account.recordUid || !account.client) return '';
+  try {
+    await api('/api/keeper/prefer', {
+      method: 'POST',
+      body: JSON.stringify({ client: account.client, recordUid: account.recordUid }),
+    });
+    return '';
+  } catch (error) {
+    return error.message;
+  }
+}
+
 async function exchangeAuth() {
   const tenant = selectedTenant();
   if (!tenant) throw new Error('Add a tenant first.');
-  setStatus('authStatus', 'Opening a sign-in window for Exchange…');
-  await api(`/api/tenants/${tenant.clientNumber}/restart`, {
-    method: 'POST',
-    body: JSON.stringify({ showConsole: true }),
-  }, 60000);
-  await waitForWorkerReady(tenant.clientNumber);
-  setStatus('authStatus', 'Complete Exchange sign-in in the window on this PC…');
-  await runAuthCommand(tenant.clientNumber, 'EXCHANGE_AUTH', 'EXCHANGE_AUTH_SUCCESS', 'EXCHANGE_AUTH_FAILED', 'Exchange sign-in');
-  await refreshTenants();
-  setStatus('authStatus', 'Exchange sign-in finished. Run Graph Auth next.');
+  const client = state.ticket ? String(state.ticket.companyName || '').replace(/[|\r\n]/g, ' ').trim() : '';
+  const keeper = await resolveKeeperForHunter(client);
+  setStatus('authStatus', keeper ? `Opening Exchange sign-in for ${keeper.title}…` : 'Opening a sign-in window for Exchange…');
+  try {
+    await api(`/api/tenants/${tenant.clientNumber}/restart`, {
+      method: 'POST',
+      body: JSON.stringify({ showConsole: true }),
+    }, 60000);
+    await waitForWorkerReady(tenant.clientNumber);
+    setStatus('authStatus', keeper
+      ? `Complete Exchange sign-in for ${keeper.title} in the window on this PC…`
+      : 'Complete Exchange sign-in in the window on this PC…');
+    await runAuthCommand(tenant.clientNumber, `EXCHANGE_AUTH${keeperSuffix(keeper)}`, 'EXCHANGE_AUTH_SUCCESS', 'EXCHANGE_AUTH_FAILED', 'Exchange sign-in');
+    const saved = keeper ? await rememberKeeper(keeper) : '';
+    await refreshTenants();
+    setStatus('authStatus', saved
+      ? `Exchange sign-in finished. The Keeper account was not saved (${saved}). Run Graph Auth next.`
+      : 'Exchange sign-in finished. Run Graph Auth next.');
+  } catch (error) {
+    if (keeperPage && keeperPage.client === client) keeperPage = null;
+    throw error;
+  }
 }
 
 async function graphAuth() {
@@ -2221,19 +2455,32 @@ async function graphAuth() {
   const tenant = selectedTenant();
   if (!tenant) throw new Error('Add a tenant first.');
   if (!tenant.exchangeAuthenticated) throw new Error('Run Exchange Auth first.');
-  setStatus('authStatus', 'Starting Graph sign-in…');
-  const worker = await api(`/api/tenants/${tenant.clientNumber}/ensure-worker`, {
-    method: 'POST',
-    body: JSON.stringify({ restartIfDead: true, showConsole: true }),
-  }, 60000);
-  if (worker.restarted) await waitForWorkerReady(tenant.clientNumber);
-  let command = 'GRAPH_AUTH';
-  if (tenant.exoTenantId) command += `|TENANT_ID:${tenant.exoTenantId}`;
-  else command += '|INTERACTIVE:1';
-  setStatus('authStatus', 'Complete Graph sign-in in the window on this PC…');
-  await runAuthCommand(tenant.clientNumber, command, 'GRAPH_AUTH_SUCCESS', 'GRAPH_AUTH_FAILED', 'Graph sign-in');
-  await refreshTenants();
-  setStatus('authStatus', 'Graph sign-in finished. This tenant can run a threat check.');
+  const client = state.ticket ? String(state.ticket.companyName || '').replace(/[|\r\n]/g, ' ').trim() : '';
+  const keeper = await resolveKeeperForHunter(client);
+  setStatus('authStatus', keeper ? `Starting Graph sign-in for ${keeper.title}…` : 'Starting Graph sign-in…');
+  try {
+    const worker = await api(`/api/tenants/${tenant.clientNumber}/ensure-worker`, {
+      method: 'POST',
+      body: JSON.stringify({ restartIfDead: true, showConsole: true }),
+    }, 60000);
+    if (worker.restarted) await waitForWorkerReady(tenant.clientNumber);
+    let command = 'GRAPH_AUTH';
+    if (tenant.exoTenantId) command += `|TENANT_ID:${tenant.exoTenantId}`;
+    else command += '|INTERACTIVE:1';
+    command += keeperSuffix(keeper);
+    setStatus('authStatus', keeper
+      ? `Complete Graph sign-in for ${keeper.title} in the window on this PC…`
+      : 'Complete Graph sign-in in the window on this PC…');
+    await runAuthCommand(tenant.clientNumber, command, 'GRAPH_AUTH_SUCCESS', 'GRAPH_AUTH_FAILED', 'Graph sign-in');
+    const saved = keeper ? await rememberKeeper(keeper) : '';
+    await refreshTenants();
+    setStatus('authStatus', saved
+      ? `Graph sign-in finished. The Keeper account was not saved (${saved}). This tenant can run a threat check.`
+      : 'Graph sign-in finished. This tenant can run a threat check.');
+  } catch (error) {
+    if (keeperPage && keeperPage.client === client) keeperPage = null;
+    throw error;
+  }
 }
 
 async function returnToQueue() {
@@ -2659,7 +2906,49 @@ $('savedFilters').addEventListener('change', () => {
 $('btnDeleteFilter').addEventListener('click', () => {
   try { deleteSavedFilter(); } catch (e) { setStatus('queueStatus', e.message, 'bad'); }
 });
+function renderWatcherBoard(tickets) {
+  const list = document.getElementById('watcherBoard');
+  if (!list) return;
+  list.replaceChildren();
+  for (const row of Array.isArray(tickets) ? tickets : []) {
+    const li = document.createElement('li');
+    const company = row.company ? ` ${row.company}` : '';
+    li.textContent = `Ticket ${row.ticketId}${company}: ${row.phase}. ${row.detail || ''}`;
+    list.appendChild(li);
+  }
+}
+
+async function refreshWatcher() {
+  const data = await api('/api/triage/watcher', {}, 15000);
+  const watcher = data.watcher || {};
+  state.watcherRunning = !!watcher.running;
+  const btn = $('btnWatcher');
+  btn.textContent = watcher.running ? (watcher.stopping ? 'Stopping ticket watcher' : 'Stop ticket watcher') : 'Start ticket watcher';
+  btn.disabled = !!watcher.stopping;
+  const last = asArray(watcher.results)[0];
+  const lastText = last ? ` Last: ticket ${last.ticketId} ${last.outcome}${last.verdict ? ` (${last.verdict})` : ''}.` : '';
+  setStatus('watcherStatus', `${watcher.text || ''}${lastText}${watcher.folder ? ` Results: ${watcher.folder}` : ''}`);
+  renderWatcherBoard(watcher.tickets);
+}
+
+$('btnWatcher').addEventListener('click', () => {
+  const path = state.watcherRunning ? '/api/triage/watcher/stop' : '/api/triage/watcher/start';
+  api(path, { method: 'POST', body: JSON.stringify({}) }, 15000)
+    .then(refreshWatcher)
+    .catch((e) => setStatus('watcherStatus', e.message, 'bad'));
+});
+
 syncHours();
 switchHunterMode();
 refreshQueue().catch((e) => setStatus('queueStatus', e.message, 'bad'));
 refreshTenants().catch(() => {});
+refreshWatcher().catch(() => {});
+setInterval(() => { refreshWatcher().catch(() => {}); }, 15000);
+
+async function refreshReviewCount() {
+  const data = await api('/api/triage/review-queue?state=pending', {}, 15000);
+  $('reviewQueueLink').textContent = `Review queue (${Number(data.counts?.pending || 0)} pending)`;
+}
+
+refreshReviewCount().catch(() => {});
+setInterval(() => { refreshReviewCount().catch(() => {}); }, 30000);
