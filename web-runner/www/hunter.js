@@ -1875,8 +1875,8 @@ async function reviewAgain() {
   if (state.multiRun) {
     $('btnReviewAgain').hidden = true;
     try {
-      await reviseMultiReview($('reviewRevision').value.trim());
-      setStatus('scanStatus', 'Multi-account review finished.');
+      const rev2 = await reviseMultiReview($('reviewRevision').value.trim());
+      setStatus('scanStatus', rev2 && rev2.revised === false ? (rev2.analysisNote || 'The multi-account report was not revised.') : ('Multi-account report reviewed again. ' + ((rev2 && rev2.analysisNote) || '')).trim(), rev2 && rev2.revised === false ? 'bad' : undefined);
     } finally {
       $('btnReviewAgain').hidden = false;
     }
@@ -1942,50 +1942,37 @@ function blastSection() {
 async function reviseMultiReview(revision) {
   const prior = ($('review').value || state.review || '').trim();
   if (!prior) throw new Error('Run the multi-account investigation before revising the review.');
-  const note = String(revision || '').trim() || 'Review the previous report again. Keep the same facts and the same conclusions unless the report itself contradicts them.';
   const run = state.multiRun || {};
-  const header = [
-    'Multi-account investigation report (no single mailbox).',
-    run.mode ? `Scope: ${run.mode === 'all' ? 'all accounts in the tenant' : `${(run.users || []).length} selected account(s)`}.` : '',
-    run.days ? `Time window: ${run.days} day(s).` : '',
-    run.instructions ? `Investigation instructions: ${String(run.instructions).slice(0, 1500)}` : '',
-  ].filter(Boolean).join('\n');
-  const facts = {
-    mailbox: 'multi-account investigation',
-    ticketNumber: state.ticket ? String(state.ticket.ticketId || '') : '',
-    ticket: header,
-    company: (state.ticket && state.ticket.companyName) || '',
-    revision: note,
-    priorReview: prior,
-  };
-  setStatus('scanStatus', 'Rewriting the multi-account review with Hatz…');
-  const started = await api('/api/triage/bec-review-start', { method: 'POST', body: JSON.stringify(facts) }, 30000);
-  const jobId = started && started.job && started.job.id;
-  if (!jobId) throw new Error('The review did not start.');
-  const began = Date.now();
-  while (Date.now() - began < 360000) {
-    const data = await api(`/api/triage/bec-review-job?id=${encodeURIComponent(jobId)}`, {}, 20000);
-    const job = data.job || {};
-    if (job.done) {
-      if (job.error) throw new Error(job.error);
-      const text = String((job.result && job.result.text) || job.text || '').trim();
-      if (!text) throw new Error('The model returned an empty review.');
-      state.review = text;
-      $('review').value = text;
-      showOutput('review', { keepSetup: true });
-      return;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 500));
-  }
-  throw new Error('The review timed out.');
+  const hasTicket = Boolean(state.ticket && state.ticket.ticketId);
+  setStatus('scanStatus', 'Rewriting the multi-account report…');
+  const data = await api('/api/multi-hunter/revise', {
+    method: 'POST',
+    body: JSON.stringify({
+      priorReport: prior,
+      revision: String(revision || '').trim(),
+      instructions: run.instructions || '',
+      investigationType: run.investigationType || '',
+      mode: run.mode || '',
+      users: run.users || [],
+      days: run.days || 0,
+      ticketContent: hasTicket ? String(state.ticket.ticketContent || '').slice(0, 2000) : '',
+    }),
+  }, 360000);
+  if (!data || !data.ok) throw new Error((data && data.error) || 'The multi-account revision failed.');
+  const text = String(data.report || '').trim();
+  if (!text) throw new Error('The revision returned an empty report.');
+  state.review = text;
+  $('review').value = text;
+  showOutput('review', { keepSetup: true });
+  return data;
 }
 async function reviseReview() {
   if (state.multiRun) {
     const multiRevision = $('reviewRevision').value.trim();
     if (!multiRevision) throw new Error('Write what the next review should change.');
-    await reviseMultiReview(multiRevision);
+    const rev1 = await reviseMultiReview(multiRevision);
     $('reviewRevision').value = '';
-    setStatus('scanStatus', 'Multi-account review revised.');
+    setStatus('scanStatus', rev1 && rev1.revised === false ? (rev1.analysisNote || 'The multi-account report was not revised.') : ('Multi-account report revised. ' + ((rev1 && rev1.analysisNote) || '')).trim(), rev1 && rev1.revised === false ? 'bad' : undefined);
     return;
   }
   const mailbox = $('mailbox').value.trim();
@@ -2845,6 +2832,7 @@ async function runMultiAccountInvestigation() {
     mode: params.mode,
     users: params.users,
     instructions: params.instructions,
+    investigationType: investigationType,
     days: params.days,
     clientNumber,
   };

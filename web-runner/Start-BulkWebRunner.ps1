@@ -1729,6 +1729,36 @@ Per-Account Details:
         }
     }
 
+    if ($Path -eq '/api/multi-hunter/revise' -and $Method -eq 'POST') {
+        # Rewrites a multi-account hunter report. Needs no tenant session and no ticket.
+        if (-not $Body) { throw 'Missing request body.' }
+        $priorReport = [string]$Body.priorReport
+        if ([string]::IsNullOrWhiteSpace($priorReport)) { throw 'Run the multi-account investigation before revising the review.' }
+
+        Import-Module (Join-Path $script:ProjectRoot 'Modules\MultiAccountHunter.psm1') -Force -ErrorAction Stop
+        $aiSettingsPath = Join-Path $script:ProjectRoot 'web-runner\ai-review.settings.json'
+        $revisionResult = Invoke-MultiAccountReportRevision `
+            -PriorReport $priorReport `
+            -Revision ([string]$Body.revision) `
+            -Instructions ([string]$Body.instructions) `
+            -InvestigationType ([string]$Body.investigationType) `
+            -Mode ([string]$Body.mode) `
+            -Users @($Body.users | Where-Object { $_ }) `
+            -Days ([int]$(if ($Body.days) { $Body.days } else { 0 })) `
+            -TicketContent ([string]$Body.ticketContent) `
+            -AiReviewSettingsPath $aiSettingsPath
+
+        return @{
+            ok           = $true
+            report       = [string]$revisionResult.Report
+            revised      = [bool]$revisionResult.Revised
+            llmSource    = [string]$revisionResult.Source
+            llmProvider  = [string]$revisionResult.Provider
+            llmModel     = [string]$revisionResult.Model
+            analysisNote = [string]$revisionResult.AnalysisNote
+            llmError     = [string]$revisionResult.Error
+        }
+    }
     throw "Not found: $Method $Path"
 }
 
