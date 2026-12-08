@@ -1544,15 +1544,37 @@ function Handle-ApiRequest {
             $findingsSummary = "$($export.FindingCount) finding(s) exported to CSV."
         }
 
-        $llmAnalysis = $null
+        $llmResult = $null
         try {
-            $llmAnalysis = Invoke-MultiAccountLlmAnalysis -Summary $summary -Instructions $instructions -TicketContent ([string]$Body.ticketContent)
+            $llmResult = Invoke-MultiAccountLlmAnalysis -Summary $summary -Instructions $instructions -TicketContent ([string]$Body.ticketContent)
         }
         catch {
             Write-Warning "LLM analysis unavailable: $($_.Exception.Message)"
         }
 
-        $report = if ($llmAnalysis) {
+        $llmAnalysis = ''
+        $llmSource = 'none'
+        $llmProvider = ''
+        $llmModel = ''
+        $llmError = ''
+        if ($llmResult) {
+            $llmAnalysis = [string]$llmResult.Text
+            $llmSource = [string]$llmResult.Source
+            $llmProvider = [string]$llmResult.Provider
+            $llmModel = [string]$llmResult.Model
+            $llmError = [string]$llmResult.Error
+        }
+        $llmHasText = -not [string]::IsNullOrWhiteSpace($llmAnalysis)
+        $analysisNote = if ($llmHasText) {
+            "Analysis: LLM, provider $llmProvider, model $llmModel, settings from $llmSource"
+        }
+        elseif ($llmSource -ne 'none') {
+            "Analysis: rule-based fallback. The LLM call ($llmProvider from $llmSource) failed."
+        }
+        else {
+            'Analysis: rule-based. No LLM provider and key found in multi-hunter-settings.json or ai-review.settings.json.'
+        }
+        $report = if ($llmHasText) {
             @"
 MULTI-ACCOUNT THREAT HUNTER REPORT
 
@@ -1562,6 +1584,8 @@ $llmAnalysis
 
 RULE-BASED FINDINGS SUMMARY:
 $findingsSummary
+
+$analysisNote
 
 Investigation Parameters:
 - Mode: $mode
@@ -1573,6 +1597,8 @@ Investigation Parameters:
         } else {
             @"
 MULTI-ACCOUNT THREAT HUNTER REPORT
+
+$analysisNote
 
 Investigation Parameters:
 - Mode: $mode
@@ -1589,7 +1615,7 @@ Per-Account Details:
 "@
         }
 
-        if (-not $llmAnalysis) {
+        if (-not $llmHasText) {
         foreach ($account in $summary.Accounts) {
             $report += "`n`n--- $($account.UserPrincipalName) ---`n"
             if ($account.Status -ne 'Success') {
@@ -1652,7 +1678,11 @@ Per-Account Details:
             report       = $report
             summaryFile  = $export.SummaryFile
             findingsFile = $export.FindingsFile
-            llmAnalysis  = ($null -ne $llmAnalysis)
+            llmAnalysis  = $llmHasText
+            llmSource    = $llmSource
+            llmProvider  = $llmProvider
+            llmModel     = $llmModel
+            analysisNote = $analysisNote
         }
     }
 
