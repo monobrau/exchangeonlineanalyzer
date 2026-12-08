@@ -113,8 +113,8 @@ function Get-DefaultSettings {
         ClientContactOverrides = '{}'
         ThirdPartyMFA = ''
         MemberberryEnabled = $false
-        MemberberryPath = 'C:\git\memberberry'
-        MemberberryExceptionsPath = 'C:\git\memberberry\exceptions.json'
+        MemberberryPath = $(if ([System.IO.Path]::DirectorySeparatorChar -eq '/') { '/opt/memberberry' } else { 'C:\git\memberberry' })
+        MemberberryExceptionsPath = $(if ([System.IO.Path]::DirectorySeparatorChar -eq '/') { '/var/lib/memberberry/exceptions.json' } else { 'C:\git\memberberry\exceptions.json' })
         PromptToCreateGraphApp = $false
         ManageApiUrl = ''
         ManageCompanyId = ''
