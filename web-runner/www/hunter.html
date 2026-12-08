@@ -232,6 +232,7 @@
           <option value="email-blast">Mass-mail / Email blast investigation</option>
           <option value="mfa-changes">MFA & auth method changes</option>
           <option value="oauth-review">OAuth app consent review</option>
+          <option value="ticket-search">ConnectWise ticket search</option>
         </select>
       </label>
     </div>
@@ -246,6 +247,7 @@
       </label>
     </div>
     <p class="muted">Multi-account runs can take several minutes. Progress shows below. Large tenants (>100 users) are batched automatically.</p>
+    <p class="muted"><strong>LLM Analysis:</strong> Configure in <code>%AppData%\ExchangeOnlineAnalyzer\multi-hunter-settings.json</code>. Set <code>LlmProvider</code> (chatgpt/claude/hatz), <code>LlmModel</code>, and <code>LlmApiKey</code>. Without LLM, falls back to rule-based analysis.</p>
     </div>
     <div class="row">
       <label>Signed-in tenant

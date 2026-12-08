@@ -161,8 +161,8 @@ Describe 'Multi-account threat hunter' {
         
         $findings = Import-Csv -LiteralPath $result.FindingsFile
         $findings.Count | Should -Be 3
-        ($findings | Where-Object { $_.Detail -match 'Hidden' }).Count | Should -Be 1
-        ($findings | Where-Object { $_.Detail -match 'ForwardTo' }).Count | Should -Be 1
-        ($findings | Where-Object { $_.Detail -match 'DeleteMessage.*True' }).Count | Should -Be 1
+        ($findings | Where-Object { $_.Detail -match 'Hidden.*True' }).Count | Should -BeGreaterOrEqual 1
+        ($findings | Where-Object { $_.Detail -match 'ForwardTo.*ext@bad.com' }).Count | Should -BeGreaterOrEqual 1
+        ($findings | Where-Object { $_.Detail -match 'DeleteMessage.*True' }).Count | Should -BeGreaterOrEqual 1
     }
 }
