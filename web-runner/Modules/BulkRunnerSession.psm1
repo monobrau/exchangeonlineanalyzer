@@ -1596,13 +1596,18 @@ function Resolve-BulkRunnerContainmentExportFolder {
         }
     }
 
-    $docs = [Environment]::GetFolderPath('MyDocuments')
-    if ([string]::IsNullOrWhiteSpace($docs)) {
-        $home = [string]$env:HOME
-        if ([string]::IsNullOrWhiteSpace($home)) { $home = '/var/lib/exchangeonlineanalyzer' }
-        $docs = Join-Path $home 'Documents'
+    $docs = if (Get-Command Get-EoaDocumentsFolder -ErrorAction SilentlyContinue) {
+        Get-EoaDocumentsFolder
+    } else {
+        $d = [Environment]::GetFolderPath('MyDocuments')
+        if ([string]::IsNullOrWhiteSpace($d)) {
+            $home = [string]$env:HOME
+            if ([string]::IsNullOrWhiteSpace($home)) { $home = '/var/lib/exchangeonlineanalyzer' }
+            $d = Join-Path $home 'Documents'
+        }
+        $d
     }
-    $root = Join-Path $docs 'ExchangeOnlineAnalyzer\SecurityInvestigation'
+    $root = Join-Path $docs 'ExchangeOnlineAnalyzer/SecurityInvestigation'
     $name = if (-not [string]::IsNullOrWhiteSpace($CompanyName)) { $CompanyName }
     elseif ($tenant -and $tenant.ExoOrganizationName) { [string]$tenant.ExoOrganizationName }
     elseif ($tenant -and $tenant.GraphTenantName) { [string]$tenant.GraphTenantName }

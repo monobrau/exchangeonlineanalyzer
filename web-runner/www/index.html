@@ -261,6 +261,11 @@
     .deviceLogin .code { font-size: 1.7rem; letter-spacing: 0.14em; font-weight: 700; }
     .deviceLogin .deviceRow { margin-top: 0.65rem; padding-top: 0.55rem; border-top: 1px solid #b6d4f5; }
     .deviceLogin .deviceRow:first-of-type { border-top: 0; padding-top: 0; }
+    .signinLicense { position: sticky; top: 0.5rem; z-index: 29; margin: 0 0 1rem; padding: 0.85rem 1rem; border: 2px solid #9a6700; border-radius: 8px; background: #fff8c5; box-shadow: 0 4px 16px rgba(154, 103, 0, 0.16); }
+    .signinLicense h2 { margin: 0 0 0.35rem; font-size: 1.05rem; }
+    .signinLicense .licenseRow { margin-top: 0.65rem; padding-top: 0.55rem; border-top: 1px solid #e3c56a; }
+    .signinLicense .licenseRow:first-of-type { border-top: 0; padding-top: 0; margin-top: 0; }
+    .signinLicense a.buttonLink { display: inline-block; padding: 0.35rem 0.7rem; border-radius: 6px; background: #9a6700; color: #fff; text-decoration: none; font-weight: 600; }
 
   </style>
 
@@ -272,6 +277,7 @@
 
   <p class="muted" id="runnerAuthHint">Per-browser session; app registrations are shared on this host. <strong>Exchange Auth</strong> first for auto WCM, then Graph Auth. Device codes appear above.</p>
   <div id="deviceLogin" class="deviceLogin" hidden></div>
+  <div id="signinLicense" class="signinLicense" hidden></div>
 
 
 
@@ -435,8 +441,9 @@
       <summary>App registrations (WCM) <span id="appRegsSummary" class="muted">(loading…)</span></summary>
       <div class="collapsible-body">
         <div class="wcmActions">
-          <button type="button" id="btnCreateGraphApp">Create Graph App</button>
+          <button type="button" id="btnCreateGraphApp" title="Sign in to the tenant. If River Run Security Investigator already exists there, it is deleted and a new secret is saved on this host.">Create Graph App</button>
           <button type="button" id="btnUpdateGraphAppScopes" title="Add missing Graph application permissions to the existing River Run app. Does not rotate the client secret.">Update Graph App scopes</button>
+          <button type="button" id="btnReplaceGraphApp" title="Delete the River Run app in the tenant you name, create a new one with a new secret, and save it on this host.">Replace Graph App</button>
           <button type="button" id="btnDeleteGraphApp" class="danger">Delete Graph App</button>
           <button type="button" id="btnExportWcm" title="Downloads GraphAppCredentials.eoa-creds in this browser (your Downloads folder). Shift+click on Windows for a Save dialog on the runner PC.">Export creds</button>
           <button type="button" id="btnImportWcm" title="Pick an .eoa-creds file from this PC, then enter its encryption password">Import creds</button>
@@ -445,7 +452,34 @@
           <button type="button" id="btnLoadAppRegs" title="Re-fetch display names from Graph for tenants missing WCM labels (slow)">Refresh from Graph</button>
           <button type="button" id="btnCheckAppRegPerms" title="Acquire a token for each WCM app and compare roles to the current River Run permission set">Check permissions</button>
         </div>
-        <p class="muted" id="appRegsHint" style="margin:0 0 0.4rem;font-size:0.8rem">Green = current roles. Amber = needs Update Graph App scopes. Red = token/WCM failed. Check permissions before Graph Auth if an app may be outdated.</p>
+        <p class="muted" id="appRegsHint" style="margin:0 0 0.4rem;font-size:0.8rem">Green = current roles. Amber = needs Update Graph App scopes. Red = token/WCM failed. Replace Graph App deletes that tenant's app and writes a new secret. Check permissions before Graph Auth if an app may be outdated.</p>
+        <div class="row" style="margin:0.4rem 0">
+          <button type="button" id="btnKeeperWalk">Match Keeper logins</button>
+          <button type="button" id="btnKeeperWalkPrev" disabled>Previous</button>
+          <button type="button" id="btnKeeperWalkNext" disabled>Next</button>
+          <span id="keeperWalkPos" class="muted"></span>
+        </div>
+        <div id="keeperWalk" hidden style="margin:0 0 0.6rem;padding:0.6rem;border:1px solid #d0d7de;border-radius:6px">
+          <div id="keeperWalkClient" style="font-weight:600"></div>
+          <div id="keeperWalkMatch" class="muted" style="margin:0.25rem 0 0.45rem"></div>
+          <label>Keeper account
+            <select id="keeperWalkChoice" hidden></select>
+          </label>
+          <div class="row">
+            <label>Username
+              <input id="keeperWalkUser" type="text" readonly autocomplete="off" style="min-width:18rem" />
+            </label>
+            <label>Password
+              <input id="keeperWalkPass" type="password" readonly autocomplete="off" style="min-width:18rem" />
+            </label>
+          </div>
+          <div class="row">
+            <button type="button" id="btnKeeperWalkShow">Show password</button>
+            <button type="button" id="btnKeeperWalkCopyUser">Copy username</button>
+            <button type="button" id="btnKeeperWalkCopyPass">Copy password</button>
+            <button type="button" id="btnKeeperWalkSave">Save this account</button>
+          </div>
+        </div>
         <div id="appRegs" class="appRegsList">Loading…</div>
       </div>
     </details>

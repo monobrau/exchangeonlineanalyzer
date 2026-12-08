@@ -109,7 +109,7 @@
 </head>
 <body>
   <h1>Threat hunter</h1>
-  <p class="intro muted">Open Security tickets. Posting writes notes as <span id="memberLabel">cknospe</span> and sets the status. It does not close the ticket. Multi-account mode can run with or without a ticket.</p>
+  <p class="intro muted">Open Security tickets. The threat check copies message trace, sign-ins, and unified audit into the log MCP for this client and ticket, then Hatz reviews that case. Posting writes notes as <span id="memberLabel">cknospe</span> and sets the status. It does not close the ticket. Multi-account mode can run with or without a ticket.</p>
   <div class="layout">
   <section class="card queueCard">
     <div class="row">
@@ -118,6 +118,12 @@
       <button type="button" id="btnEnrich">Add alert enrichment</button>
       <span id="queueStatus" class="muted"></span>
     </div>
+    <div class="row">
+      <button type="button" id="btnWatcher" title="Every 10 minutes, pulls planned logs for new Microsoft 365 or email tickets when Keeper picks one account with an authenticator code. Results stay on this PC. Nothing is posted to Manage.">Start ticket watcher</button>
+      <a href="review-queue.html" id="reviewQueueLink" title="Every watcher result waits here for a person. Reviewing only changes the queue on this PC.">Review queue</a>
+      <span id="watcherStatus" class="muted"></span>
+    </div>
+    <ul id="watcherBoard"></ul>
     <div class="row">
       <label>Owner
         <select id="filterOwner">
@@ -260,6 +266,13 @@
     </div>
     <p id="tenantEmpty" class="muted" hidden>No tenant yet. Add one here, then sign in to Exchange and Graph. The sign-in windows open on this PC.</p>
     <p id="authStatus" class="status"></p>
+    <div class="row" id="keeperPick" hidden>
+      <label>Keeper account
+        <select id="keeperChoice"></select>
+      </label>
+      <button type="button" id="btnKeeperUse">Use this account</button>
+      <button type="button" id="btnKeeperSkip">Sign in without Keeper</button>
+    </div>
     <div class="row">
       <label><input type="checkbox" id="autoRepull" checked /> Pull a longer window automatically</label>
     </div>

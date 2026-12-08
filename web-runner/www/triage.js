@@ -1003,6 +1003,11 @@ async function writeMemberberryNote() {
       review,
       company: (state.view && state.view.Company) || '',
       ticketNumber: (document.getElementById('memberberryTicket').value || '').trim(),
+      technicianName: (function () {
+        const id = document.getElementById('labUser').value;
+        const person = labUsersState.users.find((u) => u.id === id);
+        return person ? (person.name || '') : '';
+      })(),
     }),
   });
   const note = document.getElementById('memberberryNote');
@@ -1040,6 +1045,62 @@ document.getElementById('btnCopyAi').addEventListener('click', async () => {
   }
 });
 
+const labUsersState = { users: [] };
+
+function labUserId() {
+  const match = document.cookie.match(/(?:^|; )lab_user=([^;]*)/);
+  if (match) {
+    try { return decodeURIComponent(match[1]); } catch { return match[1]; }
+  }
+  return localStorage.getItem('lab.userId') || '';
+}
+
+function setLabUserCookie(id) {
+  const value = id || '';
+  if (value) localStorage.setItem('lab.userId', value);
+  else localStorage.removeItem('lab.userId');
+  const host = location.hostname;
+  const domain = host.endsWith('.lab.river-run.com') ? '; Domain=.lab.river-run.com' : '';
+  const secure = location.protocol === 'https:' ? '; Secure' : '';
+  document.cookie = 'lab_user=' + encodeURIComponent(value) + '; Path=/; Max-Age=' + (value ? '31536000' : '0') + '; SameSite=Lax' + domain + secure;
+}
+
+function escapeOpt(s) {
+  return String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+}
+
+function fillLabUser(id) {
+  const person = labUsersState.users.find((u) => u.id === id);
+  const bits = [];
+  if (person && person.email) bits.push(person.email);
+  if (person && person.memberIdentifier) bits.push(person.memberIdentifier);
+  document.getElementById('labIdentity').textContent = bits.join(', ');
+}
+
+function renderLabUsers(selectId) {
+  const select = document.getElementById('labUser');
+  const current = selectId || select.value || labUserId();
+  select.innerHTML = '<option value="">Not selected</option>' + labUsersState.users.map((u) => (
+    '<option value="' + escapeOpt(u.id) + '">' + escapeOpt(u.name) + '</option>'
+  )).join('');
+  const known = labUsersState.users.some((u) => u.id === current);
+  select.value = known ? current : '';
+  if (known) setLabUserCookie(current);
+  fillLabUser(select.value);
+}
+
+async function loadLabUsers() {
+  if (state.demo) return;
+  const data = await api('/api/lab-users');
+  labUsersState.users = Array.isArray(data.users) ? data.users : [];
+  renderLabUsers(labUserId());
+}
+
+document.getElementById('labUser').addEventListener('change', () => {
+  setLabUserCookie(document.getElementById('labUser').value);
+  fillLabUser(document.getElementById('labUser').value);
+});
+
 if (state.client) document.getElementById('clientLabel').textContent = `Client ${state.client}`;
 if (state.demo) document.getElementById('clientLabel').textContent = 'Demo pack';
 
@@ -1047,4 +1108,5 @@ loadPacks()
   .then(() => loadResult())
   .then(() => loadNotes())
   .then(() => loadAiSettings())
+  .then(() => loadLabUsers())
   .catch((err) => setStatus(err.message));

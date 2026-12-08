@@ -1491,7 +1491,7 @@ const REPORT_EXPORT_GROUPS = [
   {
     title: 'Microsoft Graph — identity',
     items: [
-      { key: 'IncludeSignInLogs', label: 'Sign-in logs (Exchange UAL first, Graph failback)' },
+      { key: 'IncludeSignInLogs', label: 'Interactive sign-in logs (Graph / Entra portal equivalent)' },
       { key: 'IncludeAuditLogs', label: 'Directory audit logs' },
       { key: 'IncludeMfaCoverage', label: 'MFA coverage' },
       { key: 'IncludeConditionalAccessPolicies', label: 'Conditional Access policies' },
@@ -2204,14 +2204,23 @@ async function ensureWorkerForCommands(clientNumber, { restartIfDead = true, sho
   }, 60000);
 }
 
+function deviceSignInUrl(url) {
+  const text = String(url || '').trim();
+  if (/^https:\/\//i.test(text) && !/\/error\b|code=70016|authorization_pending/i.test(text)
+      && /microsoft\.com\/devicelogin|login\.microsoft\.com\/device/i.test(text)) {
+    return text;
+  }
+  return 'https://login.microsoft.com/device';
+}
+
 function showGraphAppDeviceCode(status) {
   if (!status?.deviceCode) return;
-  const url = status.deviceUrl || 'https://login.microsoft.com/device';
+  const url = deviceSignInUrl(status.deviceUrl);
   const prev = pendingDeviceLogins.get('Graph app');
   if (prev && prev.code === status.deviceCode && prev.url === url) return;
   pendingDeviceLogins.set('Graph app', { code: status.deviceCode, url });
   renderDeviceLoginBanner();
-  log(`Graph app sign-in code ${status.deviceCode}. Use the box at the top of this page.`);
+  log(`Graph app sign-in code ${status.deviceCode}. Open ${url} and enter that code. The app registration is created after sign-in.`);
 }
 
 async function waitForGraphAppJob(started) {
@@ -2230,7 +2239,7 @@ async function waitForGraphAppJob(started) {
     await new Promise((resolve) => setTimeout(resolve, 2000));
     const st = await api('/api/wcm/graph-app-job', {}, 10000);
     showGraphAppDeviceCode(st);
-    if (st?.message && st.message !== lastMessage && !/secret\s*:/i.test(st.message)) {
+    if (st?.message && st.message !== lastMessage && !/secret\s*:|authorization_pending|AADSTS70016|error_uri/i.test(st.message)) {
       lastMessage = st.message;
       log(`Graph app: ${st.message}`);
     }
@@ -6002,7 +6011,14 @@ function buildBecFacts(div, mailbox) {
   const ticketNumber = (div.querySelector('.ticketInput')?.value || '').trim();
   const ticket = (div.querySelector('.ticketPaste')?.value || '').trim() || div.dataset.ticketContent || '';
   const clientNumber = div.closest('details.tenant')?.dataset?.client;
-  return { mailbox, rules, forwards, delegates, ticketNumber, ticket, company: getTenantCompanyName(div, clientNumber) };
+  const facts = { mailbox, ticketNumber, ticket, company: getTenantCompanyName(div, clientNumber) };
+  // A list missing from containment memory was not pulled. The review brief writes it as not collected, not none.
+  if (mem.rules !== undefined) facts.rules = rules;
+  if (mem.mailbox !== undefined) {
+    facts.forwards = forwards;
+    facts.delegates = delegates;
+  }
+  return facts;
 }
 
 function renderBecReview(div, result) {
@@ -6097,40 +6113,59 @@ function presentedLocalZone() {
 function becFactsFromMemory(div, mailbox, audit, windowNote) {
   const facts = buildBecFacts(div, mailbox);
   const mem = containmentMemory(div);
-  facts.authMethods = asArray(mem.authMethods);
-  facts.devices = asArray(mem.devices);
-  facts.intune = asArray(mem.intune);
-  facts.oauth = asArray(mem.oauth);
-  facts.roles = asArray(mem.roles);
-  facts.mobile = asArray(mem.mobile);
+  ['authMethods', 'devices', 'intune', 'oauth', 'roles', 'mobile'].forEach((key) => {
+    if (mem[key] !== undefined) facts[key] = asArray(mem[key]);
+  });
+  let auditApps = false;
   if (audit) {
-    facts.mfaPosture = audit.MfaPosture || audit.mfaPosture || null;
-    facts.messageTrace = asArray(audit.MessageTrace || audit.messageTrace);
-    facts.ual = asArray(audit.Ual || audit.ual);
-    if (audit && (Object.prototype.hasOwnProperty.call(audit, 'Dlp') || Object.prototype.hasOwnProperty.call(audit, 'dlp'))) {
-      facts.dlp = asArray(audit.Dlp || audit.dlp);
-    }
-    if (audit && (Object.prototype.hasOwnProperty.call(audit, 'Files') || Object.prototype.hasOwnProperty.call(audit, 'files'))) {
-      facts.files = asArray(audit.Files || audit.files);
-    }
-    if (audit && (Object.prototype.hasOwnProperty.call(audit, 'Sharing') || Object.prototype.hasOwnProperty.call(audit, 'sharing'))) {
-      facts.sharing = asArray(audit.Sharing || audit.sharing);
-    }
-    if (audit && (Object.prototype.hasOwnProperty.call(audit, 'Alerts') || Object.prototype.hasOwnProperty.call(audit, 'alerts'))) {
-      facts.alerts = asArray(audit.Alerts || audit.alerts);
-    }
-    facts.signIns = asArray(audit.SignIns || audit.signIns);
-    facts.apps = asArray(audit.Apps || audit.apps);
-    if (Object.prototype.hasOwnProperty.call(audit, 'Blasts') || Object.prototype.hasOwnProperty.call(audit, 'blasts')) {
-      facts.blasts = asArray(audit.Blasts || audit.blasts);
-    }
+    if (audit.MfaPosture || audit.mfaPosture) facts.mfaPosture = audit.MfaPosture || audit.mfaPosture;
+    const customError = (fact, a, b) => {
+      const text = audit[a] || audit[b];
+      if (text) facts[fact] = String(text);
+    };
+    const customList = (fact, a, b) => {
+      if (Object.prototype.hasOwnProperty.call(audit, a) && audit[a] != null) facts[fact] = asArray(audit[a]);
+      else if (Object.prototype.hasOwnProperty.call(audit, b) && audit[b] != null) facts[fact] = asArray(audit[b]);
+    };
+    customError('mfaPostureError', 'MfaPostureError', 'mfaPostureError');
+    customList('securityGroups', 'SecurityGroups', 'securityGroups');
+    customError('securityGroupsError', 'SecurityGroupsError', 'securityGroupsError');
+    customList('conditionalAccessPolicies', 'ConditionalAccessPolicies', 'conditionalAccessPolicies');
+    customError('conditionalAccessError', 'ConditionalAccessError', 'conditionalAccessError');
+    customList('directoryAudits', 'DirectoryAudits', 'directoryAudits');
+    customError('directoryAuditsError', 'DirectoryAuditsError', 'directoryAuditsError');
+    const mcpCase = audit.McpCase || audit.mcpCase;
+    const useMcp = Boolean(audit.useMcpLogs || audit.UseMcpLogs || mcpCase);
+    // A planned pull returns every list, so only the logs it downloaded count as checked.
+    const collectedRaw = audit.collectedLogs || audit.CollectedLogs;
+    const pulled = (log) => collectedRaw == null || asArray(collectedRaw).includes(log);
+    const has = (a, b) => Object.prototype.hasOwnProperty.call(audit, a) || Object.prototype.hasOwnProperty.call(audit, b);
+    if (has('Dlp', 'dlp') && pulled('dlp')) facts.dlp = asArray(audit.Dlp || audit.dlp);
+    if (has('Files', 'files') && pulled('files')) facts.files = asArray(audit.Files || audit.files);
+    if (has('Sharing', 'sharing') && pulled('sharing')) facts.sharing = asArray(audit.Sharing || audit.sharing);
+    if (has('Alerts', 'alerts') && pulled('alerts')) facts.alerts = asArray(audit.Alerts || audit.alerts);
+    auditApps = has('Apps', 'apps') && pulled('apps');
+    if (auditApps) facts.apps = asArray(audit.Apps || audit.apps);
+    if (has('Blasts', 'blasts') && pulled('trace')) facts.blasts = asArray(audit.Blasts || audit.blasts);
+    if (facts.rules === undefined && has('InboxRules', 'inboxRules') && pulled('rules')) facts.rules = asArray(audit.InboxRules || audit.inboxRules);
+    if (facts.forwards === undefined && has('Forwards', 'forwards') && pulled('forwarding')) facts.forwards = asArray(audit.Forwards || audit.forwards);
     facts.pullNotes = asArray(audit.PullNotes || audit.pullNotes);
     if (audit.Days || audit.days) facts.windowDays = audit.Days || audit.days;
+    if (mcpCase) facts.mcpCase = String(mcpCase);
+    if (useMcp) {
+      facts.useMcpLogs = true;
+      facts.logPlanNote = String(audit.logPlanNote || audit.LogPlanNote || '');
+      facts.mcpSources = asArray(audit.mcpSources || audit.McpSources);
+    } else {
+      facts.messageTrace = asArray(audit.MessageTrace || audit.messageTrace);
+      facts.ual = asArray(audit.Ual || audit.ual);
+      facts.signIns = asArray(audit.SignIns || audit.signIns);
+    }
   }
   const startIso = div.dataset.becWindowStart || '';
-  facts.apps = threatAppsInWindow(mem.apps, facts.apps, startIso);
-  facts.transport = threatTransportRows(mem.transport, startIso);
-  facts.connectors = threatConnectorRows(mem.connectors, startIso);
+  if (auditApps || mem.apps !== undefined) facts.apps = threatAppsInWindow(mem.apps, facts.apps, startIso);
+  if (mem.transport !== undefined) facts.transport = threatTransportRows(mem.transport, startIso);
+  if (mem.connectors !== undefined) facts.connectors = threatConnectorRows(mem.connectors, startIso);
   const gap = readAuditGap(div);
   if (gap && (asArray(gap.unchecked).length || gap.lead)) facts.collectionGap = gap;
   if (windowNote) facts.windowNote = windowNote;
@@ -6285,13 +6320,71 @@ function mergeBecAudit(prior, next, logs) {
   });
   copy.Days = next.Days || next.days || prior.Days;
   copy.PullNotes = [...asArray(prior.PullNotes || prior.pullNotes), ...asArray(next.PullNotes || next.pullNotes)];
+  copy.useMcpLogs = true;
+  copy.mcpSources = [...new Set([...asArray(prior.mcpSources || prior.McpSources), ...asArray(next.mcpSources || next.McpSources)])];
+  const priorLogs = prior.collectedLogs || prior.CollectedLogs;
+  if (priorLogs != null) copy.collectedLogs = [...new Set([...asArray(priorLogs), ...asArray(next.collectedLogs || next.CollectedLogs)])];
+  const mcpCase = next.McpCase || next.mcpCase || prior.McpCase || prior.mcpCase;
+  if (mcpCase) copy.McpCase = mcpCase;
+  const planNote = next.logPlanNote || next.LogPlanNote || prior.logPlanNote || prior.LogPlanNote;
+  if (planNote) copy.logPlanNote = planNote;
   return copy;
+}
+
+async function waitPlannedPull(jobId, div) {
+  const began = Date.now();
+  let last = '';
+  while (Date.now() - began < 600000) {
+    const data = await api(`/api/triage/planned-pull-job?id=${encodeURIComponent(jobId)}`, {}, 20000);
+    const job = data.job || {};
+    if (job.text && job.text !== last) {
+      last = job.text;
+      setBecStatus(div, job.text);
+    }
+    if (job.done) {
+      if (job.error) throw new Error(job.error);
+      return job.result || {};
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1000));
+  }
+  throw new Error('The planned log pull timed out.');
+}
+
+async function pullPlannedBec(clientNumber, div, mailbox, window, logs, note) {
+  const keeper = div._keeper;
+  if (!keeper || !keeper.recordUid || !keeper.login) {
+    throw new Error('Choose a Keeper account for this client before the threat check.');
+  }
+  const started = await api('/api/triage/planned-pull', {
+    method: 'POST',
+    body: JSON.stringify({
+      mailbox,
+      days: window.days,
+      logs: asArray(logs),
+      note: note || '',
+      recordUid: keeper.recordUid,
+      login: keeper.login,
+      client: keeper.client || getTenantCompanyName(div, clientNumber) || '',
+      ticket: (div.querySelector('.ticketInput')?.value || '').trim(),
+      tenantId: div.dataset.exoTenantId || '',
+    }),
+  }, 30000);
+  const jobId = started && started.job && started.job.id;
+  if (!jobId) throw new Error('The planned log pull did not start.');
+  const data = await waitPlannedPull(jobId, div);
+  const blasts = asArray(data.Blasts || data.blasts);
+  if (blasts.length) div.dataset.becBlasts = JSON.stringify(blasts);
+  data.useMcpLogs = true;
+  return data;
 }
 
 async function pullBecAudit(clientNumber, div, mailbox, window, logs) {
   const named = Array.isArray(logs) ? logs.filter((name) => BEC_REPULL_LOGS.includes(name)) : [];
   const extra = named.length ? `|LOGS:${named.join(',')}` : '';
-  const cmd = `REMEDIATE_BEC_AUDIT|USER:${mailbox}|START:${window.start}|END:${window.end}${extra}`;
+  const ticket = (div.querySelector('.ticketInput')?.value || '').replace(/\D/g, '');
+  const client = String(getTenantCompanyName(div, clientNumber) || '').replace(/[|\r\n]/g, ' ').trim();
+  const mcp = `${ticket ? `|TICKET:${ticket}` : ''}${client ? `|CLIENT:${client}` : ''}`;
+  const cmd = `REMEDIATE_BEC_AUDIT|USER:${mailbox}|START:${window.start}|END:${window.end}${extra}${mcp}`;
   const pulling = named.length ? `pulling ${named.join(', ')}` : 'pulling message trace, audit, DLP, alerts, and sign-ins';
   const final = await sendRemediateCommand(clientNumber, div, cmd, pulling, 300);
   const parsed = parseRemediatePayload(final || '');
@@ -6395,8 +6488,8 @@ async function runBecRepull(clientNumber, div) {
   setContainmentStatus(div, status);
   log(`Client ${clientNumber}: Threat check expanding to ${longer} days of ${label}.`);
   let next = null;
-  try { next = await pullBecAudit(clientNumber, div, pending.mailbox, again, logs); } catch (e) {
-    next = { PullNotes: [e.message], Days: longer };
+  try { next = await pullPlannedBec(clientNumber, div, pending.mailbox, again, logs, becFollowUpNote(again, logs)); } catch (e) {
+    next = { PullNotes: [e.message], Days: longer, useMcpLogs: true };
   }
   const audit = logs.length ? mergeBecAudit(prior, next, logs) : next;
   div._becAudit = audit;
@@ -6454,12 +6547,6 @@ async function runBecReview(clientNumber, div, opts = {}) {
   }
   const graph = div.dataset.graphAuthenticated === '1';
   const exo = div.dataset.exchangeAuthenticated === '1';
-  if (!graph && !exo) {
-    const message = 'Graph or Exchange auth is required for a threat check.';
-    setBecStatus(div, message);
-    setContainmentStatus(div, message, { reveal: !fromMain });
-    return;
-  }
   if (fromMain) focusContainmentUser(div, mailbox);
   const mailboxBox = div.querySelector('.becMailbox');
   if (mailboxBox) mailboxBox.value = mailbox;
@@ -6472,7 +6559,46 @@ async function runBecReview(clientNumber, div, opts = {}) {
     }
   }
   const ticket = (div.querySelector('.ticketPaste')?.value || '').trim() || div.dataset.ticketContent || '';
-  const becWindow = becWindowFromTicket(ticket);
+  if (!ticket) {
+    const message = 'Paste a ticket or enter a ticket # before the threat check.';
+    setBecStatus(div, message);
+    setContainmentStatus(div, message, { reveal: !fromMain });
+    return;
+  }
+  const company = getTenantCompanyName(div, clientNumber);
+  let keeper = null;
+  try { keeper = await resolveKeeperAccount(company, { ticket }); }
+  catch (e) {
+    const message = e.message || 'Keeper lookup failed.';
+    setBecStatus(div, message);
+    setContainmentStatus(div, message, { reveal: !fromMain });
+    return;
+  }
+  if (keeper && keeper.pending) {
+    holdForKeeperChoice(div, clientNumber, keeper, 'threat');
+    const message = 'Choose the Keeper account, then run the threat check again.';
+    setBecStatus(div, message);
+    setContainmentStatus(div, message, { reveal: !fromMain });
+    return;
+  }
+  if (!keeper || !keeper.recordUid || !keeper.login) {
+    const message = 'Choose a Keeper account for this client before the threat check.';
+    setBecStatus(div, message);
+    setContainmentStatus(div, message, { reveal: !fromMain });
+    return;
+  }
+  div._keeper = { ...keeper, client: keeper.client || company };
+  const ticketWindow = becWindowFromTicket(ticket);
+  setBecStatus(div, 'Asking which logs this ticket needs…');
+  const plan = await requestLogPlan(clientNumber, div, 'initial');
+  if (!plan) return;
+  const plannedDays = Math.max(1, Math.min(90, parseInt(plan.days || plan.Days, 10) || 1));
+  const becWindow = {
+    days: plannedDays,
+    start: new Date(Date.now() - plannedDays * 24 * 60 * 60 * 1000).toISOString(),
+    end: new Date().toISOString(),
+    hadTime: ticketWindow.hadTime,
+  };
   div.dataset.becWindowStart = becWindow.start;
   containmentBatchConfirmed = true;
   try {
@@ -6485,25 +6611,14 @@ async function runBecReview(clientNumber, div, opts = {}) {
       }
     }
     hideBecRepull(div);
-    const progress = `Threat check for ${mailbox}, last ${becWindow.days} day(s)…`;
+    const progress = `Threat check for ${mailbox}, planned ${becWindow.days} day(s)…`;
     setBecStatus(div, progress);
     setContainmentStatus(div, progress, { reveal: !fromMain });
     let audit = null;
     try {
-      audit = await pullBecAudit(clientNumber, div, mailbox, becWindow);
+      audit = await pullPlannedBec(clientNumber, div, mailbox, becWindow, asArray(plan.logs || plan.Logs), plan.note || plan.Note || '');
     } catch (e) {
-      audit = { PullNotes: [e.message], Days: becWindow.days };
-    }
-    if (auditPullFailed(audit)) {
-      const retryText = `Audit logs were not collected. Pulling unified audit, file sharing, DLP, and sign-ins again…`;
-      setBecStatus(div, retryText);
-      setContainmentStatus(div, retryText, { reveal: !fromMain });
-      log(`Client ${clientNumber}: threat check is downloading the missing audit logs.`);
-      try {
-        audit = await pullBecAudit(clientNumber, div, mailbox, becWindow);
-      } catch (e) {
-        audit = { PullNotes: [e.message], Days: becWindow.days };
-      }
+      audit = { PullNotes: [e.message], Days: becWindow.days, useMcpLogs: true, logPlanNote: plan.note || plan.Note || '' };
     }
     const tz = presentedLocalZone();
     let windowNote = becWindow.hadTime
@@ -6547,8 +6662,8 @@ async function runBecReview(clientNumber, div, opts = {}) {
         log(`Client ${clientNumber}: Threat check expanding to ${longer} days of ${label}.`);
         const prior = audit;
         let next = null;
-        try { next = await pullBecAudit(clientNumber, div, mailbox, again, askedLogs); } catch (e) {
-          next = { PullNotes: [e.message], Days: longer };
+        try { next = await pullPlannedBec(clientNumber, div, mailbox, again, askedLogs, becFollowUpNote(again, askedLogs)); } catch (e) {
+          next = { PullNotes: [e.message], Days: longer, useMcpLogs: true };
         }
         audit = askedLogs.length ? mergeBecAudit(prior, next, askedLogs) : next;
         div._becAudit = audit;
@@ -7093,11 +7208,12 @@ function renderDeviceLoginBanner() {
   host.hidden = false;
   const parts = ['<h2>Microsoft sign-in</h2>'];
   for (const [client, info] of pendingDeviceLogins) {
+    const url = deviceSignInUrl(info.url);
     parts.push(
-      `<div class="deviceRow" data-code="${escapeHtml(info.code)}" data-url="${escapeHtml(info.url)}">` +
+      `<div class="deviceRow" data-code="${escapeHtml(info.code)}" data-url="${escapeHtml(url)}">` +
       `<div>${escapeHtml(/^\d+$/.test(String(client)) ? `Client ${client}` : String(client))}</div>` +
       `<div class="code">${escapeHtml(info.code)}</div>` +
-      `<div class="muted">Open ${escapeHtml(info.url)} and enter this code.</div>` +
+      `<div class="muted">Open ${escapeHtml(url)} and enter this code.${String(client) === 'Graph app' ? ' Sign in as a tenant admin. The app registration is created after this finishes.' : ''}</div>` +
       `<div class="row">` +
       `<button type="button" class="primary" data-device-action="open">Copy code and open sign-in</button>` +
       `<button type="button" data-device-action="copy">Copy code</button>` +
@@ -7118,8 +7234,60 @@ async function pollWorkerLog(clientNumber) {
     pre.textContent += (pre.textContent && !pre.textContent.endsWith('\n') ? '\n' : '') + chunk;
     pre.scrollTop = pre.scrollHeight;
   }
-  if (chunk) parseDeviceLoginText(clientNumber, chunk);
+  if (chunk) {
+    parseDeviceLoginText(clientNumber, chunk);
+    parseSignInLicenseText(clientNumber, chunk);
+  }
 }
+
+const signInLicenseAlerts = new Map();
+
+function parseSignInLicenseText(clientNumber, text) {
+  const raw = String(text || '');
+  if (!/SIGNIN_LICENSE_LIMITED:/i.test(raw)) return;
+  const key = String(clientNumber);
+  const urlMatch = /https?:\/\/\S+/i.exec(raw);
+  const url = urlMatch
+    ? urlMatch[0].replace(/[.,)]+$/, '')
+    : 'https://entra.microsoft.com/#view/Microsoft_AAD_IAM/ActiveDirectoryMenuBlade/~/SignIns';
+  const prev = signInLicenseAlerts.get(key);
+  if (prev && prev.url === url) return;
+  signInLicenseAlerts.set(key, { url });
+  log(`Client ${clientNumber}: this tenant is not licensed for a full Graph sign-in export. Download sign-in logs from the Entra portal.`);
+  renderSignInLicenseBanner();
+}
+
+function renderSignInLicenseBanner() {
+  const host = document.getElementById('signinLicense');
+  if (!host) return;
+  if (signInLicenseAlerts.size === 0) {
+    host.hidden = true;
+    host.replaceChildren();
+    return;
+  }
+  host.hidden = false;
+  const parts = ['<h2>Sign-in logs need the Entra portal</h2>'];
+  for (const [client, info] of signInLicenseAlerts) {
+    const label = /^\d+$/.test(String(client)) ? `Client ${client}` : String(client);
+    parts.push(
+      `<div class="licenseRow">` +
+      `<div><strong>${escapeHtml(label)}</strong> is not licensed for a full Microsoft Graph interactive sign-in pull (Entra ID P1 or P2). A Global Admin sign-in does not change that.</div>` +
+      `<p class="muted" style="margin:0.35rem 0">Any automated SignInLogs file is the thinner Exchange audit failback. Download the interactive sign-in log in the Entra portal and add that file to the report pack.</p>` +
+      `<div class="row">` +
+      `<a class="buttonLink" href="${escapeHtml(info.url)}" target="_blank" rel="noopener">Open Entra sign-in logs</a>` +
+      `<button type="button" data-license-dismiss="${escapeHtml(String(client))}">Dismiss</button>` +
+      `</div></div>`
+    );
+  }
+  host.innerHTML = parts.join('');
+}
+
+document.addEventListener('click', (event) => {
+  const btn = event.target.closest('[data-license-dismiss]');
+  if (!btn) return;
+  signInLicenseAlerts.delete(btn.dataset.licenseDismiss);
+  renderSignInLicenseBanner();
+});
 
 function focusClientLogTab(clientNumber) {
   syncLogTabs([clientNumber]);
@@ -7503,6 +7671,17 @@ function renderTenants(session) {
 
       ${buildEmailTriagePanelHtml()}
 
+      <div class="keeperPick" hidden style="margin:0.35rem 0;padding:0.5rem;border:1px solid #d0d7de;border-radius:6px">
+        <div class="keeperPickReason" style="margin-bottom:0.35rem"></div>
+        <div class="row">
+          <label>Keeper account
+            <select class="keeperChoice"></select>
+          </label>
+          <button type="button" class="keeperUse">Use this account</button>
+          <button type="button" class="keeperSkip">Sign in without Keeper</button>
+        </div>
+      </div>
+
       <div>
 
         <button class="exoAuth">Exchange Auth</button>
@@ -7570,6 +7749,17 @@ function renderTenants(session) {
     });
 
     div.querySelector('.graphAuth').addEventListener('click', () => graphAuth(t.clientNumber, div));
+
+    div.querySelector('.keeperUse')?.addEventListener('click', () => {
+      const uid = div.querySelector('.keeperChoice')?.value || '';
+      const which = div.dataset.keeperFor === 'graph' ? graphAuth : exoAuth;
+      which(t.clientNumber, div, { selectedUid: uid });
+    });
+
+    div.querySelector('.keeperSkip')?.addEventListener('click', () => {
+      const which = div.dataset.keeperFor === 'graph' ? graphAuth : exoAuth;
+      which(t.clientNumber, div, { skipKeeper: true });
+    });
 
     div.querySelector('.caCatalogJump')?.addEventListener('click', () => {
       const panel = div.querySelector('details.caCatalogPanel');
@@ -7655,6 +7845,7 @@ function renderTenants(session) {
       removeTenant(t.clientNumber, div);
     });
     autoSelectAppRegForExo(div, t.exoTenantId);
+    paintKeeperPick(div, t.clientNumber);
     details.appendChild(summary);
     details.appendChild(div);
     tenantsEl.appendChild(details);
@@ -7870,7 +8061,144 @@ async function ensureVisibleWorkerForAuth(clientNumber, div) {
 
 }
 
-async function graphAuth(clientNumber, div) {
+const keeperPageChoice = new Map();
+const keeperPending = new Map();
+
+function keeperAccountTell(account) {
+  const kindNames = {
+    'river-run': 'River Run',
+    'global-admin': 'Global Admin',
+    'break-glass': 'Break-glass',
+    m365: 'Microsoft 365',
+    remembered: 'Saved',
+    chosen: 'Chosen',
+  };
+  const kind = kindNames[account?.kind] || kindNames[account?.source] || 'Keeper';
+  const login = String(account?.login || '').trim();
+  const title = String(account?.title || '').trim();
+  const email = /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(login);
+  let who = login || 'no username stored';
+  if (login && !email) who += ' (not a Microsoft email)';
+  return `${kind}: ${who}${title ? ` — ${title}` : ''}`;
+}
+
+function paintKeeperPick(div, clientNumber) {
+  const row = div?.querySelector('.keeperPick');
+  if (!row) return;
+  const pending = keeperPending.get(String(clientNumber));
+  if (!pending || !pending.choices?.length) {
+    row.hidden = true;
+    return;
+  }
+  const sel = row.querySelector('.keeperChoice');
+  const previous = sel?.value || '';
+  if (sel) {
+    sel.innerHTML = '';
+    pending.choices.forEach((choice) => {
+      const opt = document.createElement('option');
+      opt.value = choice.recordUid;
+      opt.textContent = keeperAccountTell(choice);
+      sel.appendChild(opt);
+    });
+    if (previous && [...sel.options].some((opt) => opt.value === previous)) sel.value = previous;
+  }
+  const note = row.querySelector('.keeperPickReason');
+  if (note) note.textContent = `${pending.reason || 'Several Keeper records match this client.'} Choose one, then click Use this account. The Microsoft window stays closed until you do.`;
+  row.hidden = false;
+}
+
+function keeperChoiceList(data) {
+  if (!data || data.choices == null) return [];
+  return Array.isArray(data.choices) ? data.choices : [data.choices];
+}
+
+function keeperCommandSuffix(account) {
+  if (!account || !account.recordUid) return '';
+  const login = String(account.login || '').trim();
+  const client = String(account.client || '').replace(/[|\r\n]/g, ' ').trim();
+  let suffix = `|KEEPER_UID:${account.recordUid}`;
+  if (/^[^@\s|]+@[^@\s|]+\.[^@\s|]+$/.test(login)) suffix += `|KEEPER_UPN:${login}`;
+  if (client) suffix += `|CLIENT:${client}`;
+  return suffix;
+}
+
+function clearKeeperPageChoice(client) {
+  keeperPageChoice.delete(String(client || '').trim().toLowerCase());
+}
+
+async function rememberKeeperAccount(account) {
+  if (!account || !account.recordUid || !account.client) return;
+  try {
+    await api('/api/keeper/prefer', {
+      method: 'POST',
+      body: JSON.stringify({ client: account.client, recordUid: account.recordUid }),
+    });
+    log(`Saved Keeper account ${account.title} for next time.`);
+  } catch (error) {
+    log(`Could not save the Keeper account for next time: ${error.message}`);
+  }
+}
+
+async function resolveKeeperAccount(clientName, options = {}) {
+  const client = String(clientName || '').replace(/[|\r\n]/g, ' ').trim();
+  if (!client || options.skip) return null;
+  const cacheKey = client.toLowerCase();
+  const selectedUid = String(options.selectedUid || '').trim();
+  if (!selectedUid && keeperPageChoice.has(cacheKey)) return keeperPageChoice.get(cacheKey);
+  log(`Reading Keeper for ${client}. The first lookup can take a couple of minutes.`);
+  const data = await api('/api/keeper/login', {
+    method: 'POST',
+    body: JSON.stringify({ client, recordUid: selectedUid, ticket: String(options.ticket || '').slice(0, 2500) }),
+  }, 240000);
+  if (!data || data.status === 'unavailable' || data.status === 'none') {
+    if (data && data.reason) log(data.reason);
+    return null;
+  }
+  let account = null;
+  if (data.status === 'selected') {
+    account = { ...data, client };
+  } else if (data.status === 'choose') {
+    const choices = keeperChoiceList(data);
+    if (!choices.length) return null;
+    return {
+      pending: true,
+      client,
+      reason: data.reason || 'Several Keeper records match this client.',
+      choices,
+    };
+  }
+  if (account) {
+    log(`${account.source === 'hatz' ? 'Hatz matched' : 'Using'} ${keeperAccountTell(account)}.`);
+    keeperPageChoice.set(cacheKey, account);
+  }
+  return account;
+}
+
+async function prepareKeeperLogin(div, clientNumber, options = {}) {
+  try {
+    return await resolveKeeperAccount(getTenantCompanyName(div, clientNumber), {
+      ...options,
+      ticket: options.ticket || getTenantTicketContent(div),
+    });
+  } catch (error) {
+    if (error && (error.keeperCancelled || /not in the list/.test(error.message || ''))) {
+      log(`Client ${clientNumber}: ${error.message}`);
+      return false;
+    }
+    log(`Client ${clientNumber}: Keeper lookup failed (${error.message}). The sign-in window will open without a saved account.`);
+    return null;
+  }
+}
+
+function holdForKeeperChoice(div, clientNumber, keeper, which) {
+  keeperPending.set(String(clientNumber), keeper);
+  if (div) div.dataset.keeperFor = which;
+  paintKeeperPick(div, clientNumber);
+  div?.querySelector('.keeperPick')?.scrollIntoView({ block: 'nearest' });
+  log(`Client ${clientNumber}: ${keeper.reason} Choose an account on this tenant, then click Use this account.`);
+}
+
+async function graphAuth(clientNumber, div, options = {}) {
 
   await withClientLock(clientNumber, async () => {
 
@@ -7879,6 +8207,17 @@ async function graphAuth(clientNumber, div) {
     setTenantButtonsDisabled(div, true);
 
     try {
+
+      const keeper = await prepareKeeperLogin(div, clientNumber, options);
+
+      if (keeper === false) return;
+
+      if (keeper && keeper.pending) {
+        holdForKeeperChoice(div, clientNumber, keeper, 'graph');
+        return;
+      }
+
+      keeperPending.delete(String(clientNumber));
 
       if (!await requireLiveWorker(clientNumber, { actionLabel: 'Graph Auth' })) {
         return;
@@ -7921,6 +8260,8 @@ async function graphAuth(clientNumber, div) {
 
       if (interactive) cmd += '|INTERACTIVE:1';
 
+      if (keeper) cmd += keeperCommandSuffix(keeper);
+
       log(`Client ${clientNumber}: Graph auth…`);
       focusClientLogTab(clientNumber);
       div.dataset.lastResponse = 'GRAPH_AUTH_STARTED';
@@ -7959,8 +8300,16 @@ async function graphAuth(clientNumber, div) {
 
       log(`Client ${clientNumber}: ${final || '(no response)'}`);
 
+      if (keeper && typeof final === 'string' && final.startsWith('GRAPH_AUTH_SUCCESS')) {
+        await rememberKeeperAccount(keeper);
+      }
+      if (keeper && typeof final === 'string' && final.startsWith('GRAPH_AUTH_FAILED')) {
+        clearKeeperPageChoice(keeper.client);
+      }
+
     } catch (e) {
 
+      clearKeeperPageChoice(getTenantCompanyName(div, clientNumber));
       log(`Client ${clientNumber}: Error: ${e.message}`);
 
     } finally {
@@ -7977,7 +8326,7 @@ async function graphAuth(clientNumber, div) {
 
 }
 
-async function exoAuth(clientNumber, div) {
+async function exoAuth(clientNumber, div, options = {}) {
 
   await withClientLock(clientNumber, async () => {
 
@@ -7986,6 +8335,17 @@ async function exoAuth(clientNumber, div) {
     setTenantButtonsDisabled(div, true);
 
     try {
+
+      const keeper = await prepareKeeperLogin(div, clientNumber, options);
+
+      if (keeper === false) return;
+
+      if (keeper && keeper.pending) {
+        holdForKeeperChoice(div, clientNumber, keeper, 'exchange');
+        return;
+      }
+
+      keeperPending.delete(String(clientNumber));
 
       if (!await requireLiveWorker(clientNumber, { actionLabel: 'Exchange Auth' })) {
         return;
@@ -8002,7 +8362,7 @@ async function exoAuth(clientNumber, div) {
 
         method: 'POST',
 
-        body: workerCommandBody('EXCHANGE_AUTH'),
+        body: workerCommandBody(`EXCHANGE_AUTH${keeper ? keeperCommandSuffix(keeper) : ''}`),
 
       });
 
@@ -8031,11 +8391,19 @@ async function exoAuth(clientNumber, div) {
 
       log(`Client ${clientNumber}: ${final || '(no response)'}`);
 
+      if (keeper && typeof final === 'string' && final.startsWith('EXCHANGE_AUTH_SUCCESS')) {
+        await rememberKeeperAccount(keeper);
+      }
+      if (keeper && typeof final === 'string' && final.startsWith('EXCHANGE_AUTH_FAILED')) {
+        clearKeeperPageChoice(keeper.client);
+      }
+
       if (final.startsWith('EXCHANGE_AUTH_SUCCESS') && !final.includes('TENANT_ID:')) {
         log(`Client ${clientNumber}: EXO tenant ID not detected — select App reg tenant before Graph Auth if auto WCM fails.`);
       }
     } catch (e) {
 
+      clearKeeperPageChoice(getTenantCompanyName(div, clientNumber));
       log(`Client ${clientNumber}: Error: ${e.message}`);
 
     } finally {
@@ -9363,16 +9731,267 @@ async function runUpdateGraphAppScopes(preferredTenantId) {
   });
 }
 
+function focusedAppRegTenantId() {
+  const selected = Array.from(document.querySelectorAll('details.tenant'))
+    .map(card => ({
+      open: card.open,
+      tenantId: card.querySelector('.appRegSelect')?.value || '',
+    }))
+    .filter(entry => entry.tenantId);
+  const openEntries = selected.filter(entry => entry.open);
+  const candidates = openEntries.length ? openEntries : selected;
+  const distinct = Array.from(new Set(candidates.map(entry => entry.tenantId)));
+  return distinct.length === 1 ? distinct[0] : '';
+}
+
+function wcmClientName(entry) {
+  let text = String(entry?.displayText || '').trim();
+  text = text.replace(/\s*\([0-9a-f-]{36}\)\s*(\(ESR\))?\s*$/i, '');
+  text = text.replace(/\s*\(ESR\)\s*$/i, '');
+  if (/^[0-9a-f-]{36}$/i.test(text)) return '';
+  return text.trim();
+}
+
+const keeperWalk = { rows: [], index: 0, passwords: new Map(), loaded: false };
+
+function keeperWalkAccount(row) {
+  if (!row || !row.match) return null;
+  if (row.match.status === 'selected') return row.match;
+  if (row.match.status !== 'choose') return null;
+  const choices = keeperChoiceList(row.match);
+  const sel = document.getElementById('keeperWalkChoice');
+  const picked = choices.find((choice) => choice.recordUid === sel?.value) || choices[0];
+  return picked || null;
+}
+
+function renderKeeperWalk() {
+  const box = document.getElementById('keeperWalk');
+  const pos = document.getElementById('keeperWalkPos');
+  const prev = document.getElementById('btnKeeperWalkPrev');
+  const next = document.getElementById('btnKeeperWalkNext');
+  if (!box) return;
+  if (!keeperWalk.rows.length) {
+    box.hidden = false;
+    if (pos) pos.textContent = keeperWalk.allRows?.length ? `${keeperWalk.allRows.length} checked` : '';
+    if (prev) prev.disabled = true;
+    if (next) next.disabled = true;
+    const client = document.getElementById('keeperWalkClient');
+    const match = document.getElementById('keeperWalkMatch');
+    if (client) client.textContent = 'Nothing to fix';
+    if (match) match.textContent = 'Every Graph app client has one Keeper account with a username and a password.';
+    const user = document.getElementById('keeperWalkUser');
+    const pass = document.getElementById('keeperWalkPass');
+    if (user) user.value = '';
+    if (pass) pass.value = '';
+    const choice = document.getElementById('keeperWalkChoice');
+    if (choice) {
+      choice.hidden = true;
+      choice.innerHTML = '';
+    }
+    return;
+  }
+  const row = keeperWalk.rows[keeperWalk.index];
+  box.hidden = false;
+  if (pos) pos.textContent = `${keeperWalk.index + 1} of ${keeperWalk.rows.length} to fix`;
+  if (prev) prev.disabled = keeperWalk.index <= 0;
+  if (next) next.disabled = keeperWalk.index >= keeperWalk.rows.length - 1;
+  const client = document.getElementById('keeperWalkClient');
+  const match = document.getElementById('keeperWalkMatch');
+  const choice = document.getElementById('keeperWalkChoice');
+  const user = document.getElementById('keeperWalkUser');
+  const pass = document.getElementById('keeperWalkPass');
+  if (client) client.textContent = row.name || row.displayText || 'Unnamed Graph app';
+  const choices = row.match && row.match.status === 'choose' ? keeperChoiceList(row.match) : [];
+  if (choice) {
+    const previous = choice.value;
+    choice.hidden = choices.length === 0;
+    choice.innerHTML = '';
+    choices.forEach((item) => {
+      const opt = document.createElement('option');
+      opt.value = item.recordUid;
+      opt.textContent = keeperAccountTell(item);
+      choice.appendChild(opt);
+    });
+    if (previous && [...choice.options].some((opt) => opt.value === previous)) choice.value = previous;
+  }
+  if (match) {
+    if (!row.name) match.textContent = 'This Graph app has no client name to look up in Keeper.';
+    else if (!row.match) match.textContent = 'Not matched yet.';
+    else if (row.match.status === 'selected') match.textContent = keeperAccountTell(row.match);
+    else if (row.match.status === 'choose') match.textContent = row.match.reason || 'Several Microsoft 365 records match. Choose the account.';
+    else match.textContent = row.match.reason || 'No Microsoft 365 record matched this client.';
+  }
+  const shown = keeperWalkAccount(row);
+  if (user) user.value = shown?.login || '';
+  const secret = shown?.recordUid ? keeperWalk.passwords.get(shown.recordUid) : null;
+  if (pass) {
+    pass.type = 'password';
+    pass.value = secret?.password || '';
+    const show = document.getElementById('btnKeeperWalkShow');
+    if (show) show.textContent = pass.value ? 'Show password' : 'Load password';
+  }
+}
+
+function keeperWalkIssue(row) {
+  if (!row?.name) return 'No client name on this Graph app.';
+  const match = row.match;
+  if (!match || match.status === 'none' || match.status === 'unavailable') return match?.reason || 'No Microsoft 365 record matched.';
+  if (match.status === 'choose') return match.reason || 'Several accounts match. Choose one.';
+  if (!match.login) return 'The matched record has no username.';
+  if (match.hasPassword === false) return 'The matched record has no password.';
+  if (match.hasTotp === false) return 'The matched record has no authenticator code.';
+  return '';
+}
+
+async function matchKeeperWalk() {
+  if (!appRegistrations.length) await loadAppRegistrations({ quiet: true, refreshTenants: false });
+  const clients = appRegistrations.map((entry) => ({ entry, name: wcmClientName(entry) })).filter((row) => row.name);
+  log(`Matching Keeper logins for ${clients.length} Graph app client(s).`);
+  const data = await api('/api/keeper/wcm', {
+    method: 'POST',
+    body: JSON.stringify({ clients: clients.map((row) => ({ name: row.name })) }),
+  }, 600000);
+  const byName = new Map();
+  keeperChoiceList({ choices: data?.matches }).forEach((match) => {
+    if (match?.client) byName.set(String(match.client).toLowerCase(), match);
+  });
+  const matches = Array.isArray(data?.matches) ? data.matches : [];
+  matches.forEach((match) => {
+    if (match?.client) byName.set(String(match.client).toLowerCase(), match);
+  });
+  keeperWalk.passwords = new Map();
+  keeperWalk.loaded = false;
+  keeperWalk.allRows = appRegistrations.map((entry) => {
+    const name = wcmClientName(entry);
+    return { entry, name, displayText: entry.displayText || '', match: name ? byName.get(name.toLowerCase()) || null : null };
+  }).sort((a, b) => (a.name || a.displayText).localeCompare(b.name || b.displayText));
+  keeperWalk.rows = keeperWalk.allRows.filter((row) => keeperWalkIssue(row));
+  keeperWalk.index = 0;
+  renderKeeperWalk();
+  const ready = keeperWalk.allRows.length - keeperWalk.rows.length;
+  log(`Keeper check: ${ready} ready. ${keeperWalk.rows.length} need a username, a password, or a choice.`);
+}
+
+async function loadKeeperWalkPasswords() {
+  const uids = [];
+  keeperWalk.rows.forEach((row) => {
+    if (row.match?.recordUid) uids.push(row.match.recordUid);
+    keeperChoiceList(row.match).forEach((choice) => { if (choice.recordUid) uids.push(choice.recordUid); });
+  });
+  const unique = [...new Set(uids)];
+  if (!unique.length) throw new Error('No Keeper record is selected.');
+  log('Reading Keeper passwords for the matched Graph app accounts. This can take a couple of minutes.');
+  const data = await api('/api/keeper/passwords', {
+    method: 'POST',
+    body: JSON.stringify({ recordUids: unique }),
+  }, 240000);
+  const records = Array.isArray(data?.records) ? data.records : (data?.records ? [data.records] : []);
+  records.forEach((record) => {
+    if (record?.recordUid) keeperWalk.passwords.set(record.recordUid, record);
+  });
+  keeperWalk.loaded = true;
+  log(`Loaded ${records.length} Keeper password(s). They stay in this page only.`);
+}
+
+document.getElementById('btnKeeperWalk')?.addEventListener('click', () => {
+  matchKeeperWalk().catch((error) => log(`Keeper match failed: ${error.message}`));
+});
+document.getElementById('btnKeeperWalkPrev')?.addEventListener('click', () => {
+  if (keeperWalk.index > 0) keeperWalk.index -= 1;
+  renderKeeperWalk();
+});
+document.getElementById('btnKeeperWalkNext')?.addEventListener('click', () => {
+  if (keeperWalk.index < keeperWalk.rows.length - 1) keeperWalk.index += 1;
+  renderKeeperWalk();
+});
+document.getElementById('keeperWalkChoice')?.addEventListener('change', () => renderKeeperWalk());
+document.getElementById('btnKeeperWalkShow')?.addEventListener('click', async () => {
+  const pass = document.getElementById('keeperWalkPass');
+  try {
+    if (!keeperWalk.loaded) await loadKeeperWalkPasswords();
+    renderKeeperWalk();
+    if (pass && pass.value) pass.type = 'text';
+  } catch (error) {
+    log('Keeper passwords could not be read.');
+  }
+});
+document.getElementById('btnKeeperWalkCopyUser')?.addEventListener('click', async () => {
+  const value = document.getElementById('keeperWalkUser')?.value || '';
+  if (!value) return;
+  try { await navigator.clipboard.writeText(value); log('Copied the Keeper username.'); }
+  catch { log('Could not copy the username.'); }
+});
+document.getElementById('btnKeeperWalkCopyPass')?.addEventListener('click', async () => {
+  const pass = document.getElementById('keeperWalkPass');
+  if (!pass?.value) {
+    log('Load the password first.');
+    return;
+  }
+  try { await navigator.clipboard.writeText(pass.value); log('Copied the Keeper password.'); }
+  catch { log('Could not copy the password.'); }
+});
+document.getElementById('btnKeeperWalkSave')?.addEventListener('click', async () => {
+  const row = keeperWalk.rows[keeperWalk.index];
+  const account = keeperWalkAccount(row);
+  if (!row?.name || !account?.recordUid) {
+    log('Choose a Keeper account before saving it.');
+    return;
+  }
+  try {
+    await api('/api/keeper/prefer', {
+      method: 'POST',
+      body: JSON.stringify({ client: row.name, recordUid: account.recordUid }),
+    });
+    row.match = { ...account, status: 'selected', source: 'chosen', client: row.name };
+    const savedName = row.name;
+    keeperWalk.rows = (keeperWalk.allRows || []).filter((item) => keeperWalkIssue(item));
+    if (keeperWalk.index >= keeperWalk.rows.length) keeperWalk.index = Math.max(0, keeperWalk.rows.length - 1);
+    renderKeeperWalk();
+    log(`Saved the Keeper account for ${savedName}.`);
+  } catch (error) {
+    log(`Could not save the Keeper account: ${error.message}`);
+  }
+});
+
 document.getElementById('btnCreateGraphApp')?.addEventListener('click', () => runAction('Create Graph App (browser sign-in on this PC)…', async () => {
   const data = await waitForGraphAppJob(await api('/api/wcm/create-graph-app', { method: 'POST', body: '{}' }, 30000));
   if (data.result?.WcmSaved) {
-    log(`Graph app created for ${data.result.TenantDisplayName || data.result.TenantId}. Select it in App reg tenant, then Graph Auth.`);
+    const verb = data.result.Replaced ? 'replaced' : 'created';
+    log(`Graph app ${verb} for ${data.result.TenantDisplayName || data.result.TenantId}. Select it in App reg tenant, then Graph Auth.`);
   } else {
     const detail = data.result?.ScriptError || data.message || '';
     log(`Create Graph App finished (exit ${data.exitCode}).${detail ? ' ' + detail : ''}`);
   }
   await loadAppRegistrations({ quiet: true, forceRefreshFromGraph: true });
 }));
+
+document.getElementById('btnReplaceGraphApp')?.addEventListener('click', async () => {
+  const prefill = focusedAppRegTenantId();
+  const typed = window.prompt(
+    'Tenant ID whose River Run Security Investigator app should be replaced.\n\nThis deletes that app, creates a new client secret, and saves it on this host. Sign-in is locked to this tenant.',
+    prefill
+  );
+  if (typed === null) return;
+  const tid = typed.trim();
+  if (!/^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$/.test(tid)) {
+    log('Replace Graph App needs the tenant ID (a GUID).');
+    return;
+  }
+  if (!window.confirm(`Replace the River Run app for ${appRegTenantLabel(tid)}? The current app and secret stop working.`)) return;
+  await runAction('Replace Graph App (browser sign-in on this PC)…', async () => {
+    const data = await waitForGraphAppJob(await api('/api/wcm/create-graph-app', {
+      method: 'POST',
+      body: JSON.stringify({ tenantId: tid, replace: true }),
+    }, 30000));
+    if (data.result?.WcmSaved) {
+      log(`Graph app replaced for ${data.result.TenantDisplayName || data.result.TenantId}. Select it in App reg tenant, then Graph Auth.`);
+    } else {
+      const detail = data.result?.ScriptError || data.message || '';
+      log(`Replace Graph App finished (exit ${data.exitCode}).${detail ? ' ' + detail : ''}`);
+    }
+    await loadAppRegistrations({ quiet: true, forceRefreshFromGraph: true });
+  });
+});
 
 function appRegTenantLabel(tenantId) {
   if (!tenantId) return '(none selected)';
