@@ -64,7 +64,7 @@ Describe 'Email triage pure functions' {
         $table = @"
 Identity                                                                  Organization                         Header
 --------                                                                  ------------                         ------
-30e534f7-8e5b-48e8-3842-08df1b463f1d b2519536-04a8-466b-92f8-0ad8af6f1e1e ARC-Seal…
+11111111-1111-1111-1111-111111111111 22222222-2222-2222-2222-222222222222 ARC-Seal…
 "@
         Get-TriageHeaderText $table | Should -Be ''
     }
@@ -608,7 +608,7 @@ Describe 'Email triage BEC review' {
         $window = Get-TriageBecWindow -Ticket 'User reported a forward on 9/20/2026 3:15 PM.' -Now ([datetime]'2026-09-26T12:00:00')
         $window.HadTime | Should -BeTrue
         $window.Days | Should -BeGreaterOrEqual 2
-        $window.Note | Should -Match ([regex]::Escape((Get-TriageLocalZoneLabel)))
+        $window.Note | Should -Match 'Central'
         $window.Note | Should -Not -Match 'UTC'
         $quietWindow = Get-TriageBecWindow -Ticket 'No clock time here.' -Now ([datetime]'2026-09-26T12:00:00')
         $quietWindow.HadTime | Should -BeFalse
@@ -656,7 +656,7 @@ We were not able to find when that particular link was created. It was set up be
         $packed | Should -Match 'Redirect payroll'
         $packed | Should -Match 'mail.evil.example'
         $packed | Should -Match ([regex]::Escape((ConvertTo-TriagePresentedTime '2026-09-20T20:15:00Z')))
-        $packed | Should -Match ([regex]::Escape((Get-TriageLocalZoneLabel)))
+        $packed | Should -Match 'Log times are Central'
         $packed | Should -Not -Match '20:15:00Z'
         $blastBrief = New-TriageBecReviewBrief -Facts ([pscustomobject]@{
             mailbox = 'alex@contoso.com'
@@ -975,8 +975,82 @@ cknospe@river-run.com
         $notes | Should -Match 'Do not contradict'
         $alert = New-TriageAlertReviewBrief -Alert $ticket -TicketNumber '1907100'
         $alert | Should -Match 'leave the mailbox as it is'
-        Get-TriageBecReviewSystemPrompt -ConfirmedIncident $false | Should -Match 'river-run.com address'
+        $prompt = Get-TriageBecReviewSystemPrompt -ConfirmedIncident $false
+        $prompt | Should -Match 'river-run.com address'
+        $prompt | Should -Match 'upload that CSV on this review'
         (Get-TriageRiverRunGuidance -Text 'Cc: alex@river-run.com') | Should -Be ''
+    }
+
+    It 'writes lists a planned pull did not collect as not collected and pulled empty lists as none' {
+        $facts = '{"mailbox":"a@contoso.com","rules":[],"oauth":[],"useMcpLogs":true,"mcpCase":"Contoso_Ticket_1","alerts":[]}' | ConvertFrom-Json
+        $lines = @((New-TriageBecReviewBrief -Facts $facts) -split "`r?`n")
+        $after = { param($title) $lines[[array]::IndexOf($lines, $title) + 1] }
+        & $after 'Inbox rules:' | Should -Be '- none'
+        & $after 'OAuth consents:' | Should -Be '- none'
+        foreach ($title in 'Forwarding:') {
+            & $after $title | Should -Be '- not collected in this pull, so this is not a clean result'
+        }
+        foreach ($title in 'Delegates:', 'MFA methods:', 'Registered devices:', 'Intune devices:', 'Directory roles:', 'App registrations created in the window:', 'Transport rules (new, undated, or mail-routing):', 'Connectors (new, undated, or enabled outbound):') {
+            $lines | Should -Not -Contain $title
+        }
+        $lines -join "`n" | Should -Not -Match 'Not collected in this pull, so these are not clean results:'
+        $planned = '{"mailbox":"a@contoso.com","useMcpLogs":true,"mcpCase":"Contoso_Ticket_1","planLogs":"IncludeSharePointSharing IncludeDLPViolations","logPlanNote":"sharing and DLP"}' | ConvertFrom-Json
+        $plannedBrief = New-TriageBecReviewBrief -Facts $planned
+        $plannedBrief | Should -Match 'Not collected in this pull, so these are not clean results: sharing and OneDrive, DLP violations.'
+    }
+
+    It 'does not say the audit command cannot select MFA coverage, conditional access, or directory audit' {
+        $mapped = ConvertTo-TriageBecAuditLogs -Keys @('IncludeSignInLogs', 'IncludeMfaCoverage', 'IncludeConditionalAccessPolicies', 'IncludeAuditLogs', 'IncludeTeamsActivity')
+        @($mapped.Logs) | Should -Be @('signins')
+        @($mapped.GraphCustom) | Should -Be @('IncludeMfaCoverage', 'IncludeConditionalAccessPolicies', 'IncludeAuditLogs')
+        @($mapped.Skipped) | Should -Be @('IncludeTeamsActivity')
+        $blamed = New-TriageBecReviewBrief -Facts ([pscustomobject]@{
+            mailbox = 'a@contoso.com'
+            pullNotes = @('Not downloaded by this pull: IncludeMfaCoverage, IncludeConditionalAccessPolicies, IncludeAuditLogs. The audit command cannot select those logs.')
+        })
+        $blamed | Should -Not -Match 'cannot select'
+        $blamed | Should -Not -Match 'IncludeMfaCoverage|IncludeConditionalAccessPolicies|IncludeAuditLogs'
+        $lines = @($blamed -split "`r?`n")
+        $after = { param($title) $lines[[array]::IndexOf($lines, $title) + 1] }
+        foreach ($title in 'Security posture:', 'Security groups:', 'Conditional Access policies:', 'Directory audit logs:') {
+            & $after $title | Should -Be '- not collected in this pull, so this is not a clean result'
+        }
+        $empty = New-TriageBecReviewBrief -Facts ([pscustomobject]@{
+            mailbox = 'a@contoso.com'
+            mfaPosture = [pscustomobject]@{ perUser = ''; securityDefaults = ''; caRequiresMfa = ''; covered = '' }
+            securityGroups = @()
+            conditionalAccessPolicies = @()
+            directoryAudits = @()
+        })
+        $emptyLines = @($empty -split "`r?`n")
+        $afterEmpty = { param($title) $emptyLines[[array]::IndexOf($emptyLines, $title) + 1] }
+        foreach ($title in 'Security posture:', 'Security groups:', 'Conditional Access policies:', 'Directory audit logs:') {
+            & $afterEmpty $title | Should -Be '- none'
+        }
+        $failed = New-TriageBecReviewBrief -Facts ([pscustomobject]@{
+            mailbox = 'a@contoso.com'
+            mfaPostureError = 'Graph sign-in failed: no reason was returned'
+            securityGroupsError = 'Graph sign-in failed: no reason was returned'
+            conditionalAccessError = 'Permission denied - requires Policy.Read.All'
+            directoryAuditsError = 'Failed to collect audit logs: access denied'
+        })
+        $failed | Should -Match 'Graph sign-in failed: no reason was returned'
+        $failed | Should -Match 'Permission denied - requires Policy.Read.All'
+        $failed | Should -Match 'Failed to collect audit logs: access denied'
+        $failed | Should -Not -Match 'cannot select'
+        $facts = New-TriageBecReviewBrief -Facts ([pscustomobject]@{
+            mailbox = 'user@contoso.com'
+            mfaPosture = [pscustomobject]@{ perUser = 'True'; securityDefaults = 'False'; caRequiresMfa = 'True'; covered = 'True' }
+            securityGroups = @([pscustomobject]@{ userPrincipalName = 'user@contoso.com'; groups = 'Global Administrator' })
+            conditionalAccessPolicies = @([pscustomobject]@{ displayName = 'Require MFA'; state = 'enabled'; riskLevel = 'Low'; indicators = '' })
+            directoryAudits = @([pscustomobject]@{ created = '2026-11-01T12:00:00Z'; activity = 'Reset user password'; category = 'UserManagement'; result = 'success'; user = 'admin@contoso.com'; target = 'Alex' })
+        })
+        $facts | Should -Match 'Per-user MFA: True'
+        $facts | Should -Match 'Security Defaults: False'
+        $facts | Should -Match 'user@contoso.com Global Administrator'
+        $facts | Should -Match 'Require MFA enabled Low'
+        $facts | Should -Match 'Reset user password'
+        $facts | Should -Not -Match 'cannot select'
     }
 
     It 'passes a technician revision into the review and the notes' {
@@ -999,8 +1073,8 @@ cknospe@river-run.com
         $notes | Should -Not -Match 'always fine'
         $internalRules = New-TriageMemberberryNoteBrief -Review 'No hidden rules.' -Audience 'internal'
         $incidentRules = New-TriageMemberberryNoteBrief -Review 'No hidden rules.' -Audience 'incident'
-        $internalRules | Should -Match 'Never recommend or suggest a password reset'
-        $incidentRules | Should -Match 'Never recommend or suggest a password reset'
+        $internalRules | Should -Match 'only inside Next steps'
+        $incidentRules | Should -Match 'only inside Next steps'
         $ask = New-TriageClientEmailBody -Review "The sign-in failed.`nPlease reset the password and revoke their sessions." -Greeting 'Good morning'
         $ask | Should -Not -Match 'reset the password'
         $ask | Should -Not -Match 'revoke their sessions'
@@ -1008,13 +1082,17 @@ cknospe@river-run.com
         $kept = New-TriageClientEmailBody -Review "A malicious inbox rule forwarded mail to attacker@evil.example.`nReset the password." -Greeting 'Good morning'
         $kept | Should -Match 'Reset the password'
         $reviewPrompt = Get-TriageBecReviewSystemPrompt -ConfirmedIncident $false
-        $reviewPrompt | Should -Match 'VERDICT: ask the client'
-        $reviewPrompt | Should -Match 'follow-up pull is not evidence'
+        $reviewPrompt | Should -Match 'Triage analysis'
+        $reviewPrompt | Should -Match 'False positive'
+        $reviewPrompt | Should -Match 'does not describe real suspicious activity'
+        $reviewPrompt | Should -Not -Match 'The first line of the reply must be exactly one of these: VERDICT:'
+        $reviewPrompt | Should -Not -Match 'false positive means the alert fired and the activity is not malicious'
+        $reviewPrompt | Should -Match 'This pass does not run another pull'
         $reviewPrompt | Should -Match 'Never conclude true positive'
         $reviewPrompt | Should -Match 'evidence rules still apply'
         $reviewPrompt | Should -Not -Match '(?m)^EVIDENCE RULES$'
         $confirmedPrompt = Get-TriageBecReviewSystemPrompt -ConfirmedIncident $true
-        $confirmedPrompt | Should -Match 'Do not recommend a password reset or session revocation'
+        $confirmedPrompt | Should -Match 'only inside Next steps'
         $moduleText = Get-Content -LiteralPath (Get-Module EmailTriage).Path -Raw
         $moduleText | Should -Match 'do not suggest a password change, a password reset, signing out everywhere'
         $moduleText | Should -Not -Match 'a password change is still fine'
@@ -1049,6 +1127,246 @@ cknospe@river-run.com
             $brief | Should -Match 'Greeting line: Good morning Chris,'
             $body = New-TriageClientEmailBody -Review 'We checked the mailbox.' -Contact 'Christine Wilms' -Greeting 'Good morning' -GreetingName 'Chris'
             $body | Should -Match '^Good morning Chris,'
+        }
+    }
+}
+
+Describe 'Planned pull sign-in order' {
+    BeforeAll {
+        InModuleScope EmailTriage {
+            $stubs = @{
+                'Get-KeeperSigninMaterial'        = 'param($RecordUid)'
+                'Get-KeeperMicrosoftToken'        = 'param($RecordUid, $Login, $Scopes, $TenantId, $ClientId, $RedirectUri, $Material)'
+                'Invoke-RemediationWorkerCommand' = 'param($Command, $ClientNumber, $CompanyName, $GraphAuthenticated, $ExchangeAuthenticated)'
+                'Set-GraphRestBearerToken'        = 'param($Token)'
+                'Get-MfaCoverageReport'           = '[CmdletBinding()] param($SelectedUsers)'
+                'Get-UserSecurityGroupsReport'    = '[CmdletBinding()] param($SelectedUsers)'
+                'Get-ConditionalAccessPolicies'   = '[CmdletBinding()] param()'
+                'Get-GraphAuditLogs'              = '[CmdletBinding()] param($DaysBack, $StartDate, $EndDate, $SelectedUsers)'
+            }
+            foreach ($name in $stubs.Keys) {
+                if (-not (Get-Command $name -ErrorAction SilentlyContinue)) {
+                    . ([scriptblock]::Create("function script:$name { $($stubs[$name]) }"))
+                }
+            }
+        }
+        function Invoke-PlannedPullWithFakes {
+            param([string[]]$Logs, [scriptblock]$Premium, [string]$GraphReply, [switch]$ExchangeFails, $SignInSlot = $null, [scriptblock]$OnStatus = $null)
+            $script:calls = New-Object System.Collections.Generic.List[string]
+            $script:exoFails = [bool]$ExchangeFails
+            $script:graphReply = $GraphReply
+            $script:slot = $SignInSlot
+            Mock -ModuleName EmailTriage Get-KeeperSigninMaterial { [void]$script:calls.Add('keeper'); [pscustomobject]@{ password = 'p'; totp = 'JBSWY3DPEHPK3PXP' } }
+            Mock -ModuleName EmailTriage Get-KeeperMicrosoftToken {
+                $which = if ([string]($Scopes -join ' ') -match 'outlook') { 'exchange' } else { 'graph' }
+                [void]$script:calls.Add("$which-token material=$([bool]$Material)")
+                if ($which -eq 'exchange' -and $script:exoFails) { throw 'AADSTS65001: The user or administrator has not consented. User: admin@contoso.com' }
+                if ($script:slot -and $null -ne $script:slotOwners) { [void]$script:slotOwners.Add([string]$script:slot.OwnerTicket) }
+                return "$which-token"
+            }
+            Mock -ModuleName EmailTriage Connect-TriageExchangeWithToken { [void]$script:calls.Add('exchange-connect') }
+            Mock -ModuleName EmailTriage Set-GraphRestBearerToken { }
+            Mock -ModuleName EmailTriage Wait-TriageNextTotpStep {
+                if ($script:slot) { $script:waitOwner = [string]$script:slot.OwnerTicket }
+                [void]$script:calls.Add('wait-next-code')
+            }
+            Mock -ModuleName EmailTriage Test-TriageGraphPremium $Premium
+            Mock -ModuleName EmailTriage Invoke-RemediationWorkerCommand {
+                $logs = if ($Command -match '\|LOGS:([^|]+)') { $Matches[1] } else { '' }
+                [void]$script:calls.Add("worker exchange=$ExchangeAuthenticated graph=$GraphAuthenticated logs=$logs enableaudit=$($Command -match '\|ENABLEAUDIT')")
+                if ($ExchangeAuthenticated) {
+                    return 'REMEDIATE_BEC:{"PullNotes":["Unified audit sign-in events (UserLoggedIn, UserLoginFailed): 3 for this mailbox in this window."],"UalSignInCount":3,"UalSignInsSearched":true,"InboxRules":[],"Forwards":[],"TenantChanges":[{"time":"2026-11-29T16:00:00-06:00","command":"Set-AdminAuditLogConfig -UnifiedAuditLogIngestionEnabled $true"}],"AuditState":{"Enabled":true,"CanSearch":true,"TurnedOn":true,"Reason":"Turned on unified audit logging."},"McpCase":"Contoso_Ticket_1"}'
+                }
+                return $script:graphReply
+            }
+            return Invoke-TriagePlannedLogPull -Mailbox 'user@contoso.com' -Days 7 -Logs $Logs -RecordUid 'uid' -Login 'admin@contoso.com' -Client 'Contoso' -Ticket '1' -TenantId 'tenant-id' -OnStatus $OnStatus -SignInSlot $SignInSlot -Company 'Contoso'
+        }
+    }
+
+    It 'signs into Exchange Online and pulls unified audit sign-ins before signing into Graph' {
+        $result = Invoke-PlannedPullWithFakes -Logs @('IncludeSignInLogs', 'IncludeInboxRules', 'IncludeMailboxForwarding') -Premium { $true } -GraphReply 'REMEDIATE_BEC:{"PullNotes":["Sign-ins pulled: 2 interactive.","Exchange Online was not signed in for this pull, so inbox state, message trace, and unified audit were not pulled."],"GraphSignInCount":5,"SignIns":[],"McpCase":"Contoso_Ticket_1"}'
+        @($script:calls) | Should -Be @(
+            'keeper',
+            'exchange-token material=True',
+            'exchange-connect',
+            'worker exchange=True graph=False logs=ualsignins,rules,forwarding enableaudit=True',
+            'wait-next-code',
+            'graph-token material=True',
+            'worker exchange=False graph=True logs=signins enableaudit=False'
+        )
+        $result.signInOrder | Should -Be @('exchange-signin', 'exchange-pull', 'graph-signin', 'graph-pull')
+        $result.collectedLogs | Should -Be @('ualsignins', 'rules', 'forwarding', 'signins')
+        $result.signInSources | Should -Be @('unified audit log', 'Graph')
+        $result.signInNote | Should -Be 'Sign-in source: the unified audit log (3 events) and Graph (5 events).'
+        $result.mcpSources | Should -Be @('SignInLogs')
+        @($result.tenantChanges).command | Should -Be @('Set-AdminAuditLogConfig -UnifiedAuditLogIngestionEnabled $true')
+        $result.PullNotes[0] | Should -Be 'Exchange Online signed in with the Keeper account before Graph. Pulled from Exchange: unified audit sign-in events, inbox rules, mailbox forwarding.'
+        ($result.PullNotes -join "`n") | Should -Not -Match 'not available|Exchange Online was not signed in'
+        $result.PSObject.Properties['InboxRules'] | Should -Not -BeNullOrEmpty
+    }
+
+    It 'owns the sign-in slot only while a ceremony runs and leaves it free for the download and the code wait' {
+        Import-Module (Join-Path (Split-Path $PSScriptRoot -Parent) 'Modules\TriageSignInSlot.psm1') -Force
+        $script:slot = New-TriageSignInSlot
+        $script:slotOwners = New-Object System.Collections.Generic.List[string]
+        $script:waitOwner = 'unset'
+        $script:downloadOwner = 'unset'
+        $onStatus = {
+            param($Text)
+            if ([string]$Text -like 'Downloading*' -and $script:slot) { $script:downloadOwner = [string]$script:slot.OwnerTicket }
+        }
+        $result = Invoke-PlannedPullWithFakes -Logs @('IncludeSignInLogs') -Premium { $true } -GraphReply 'REMEDIATE_BEC:{"PullNotes":["Sign-ins pulled: 2 interactive."],"GraphSignInCount":5,"SignIns":[],"McpCase":"Contoso_Ticket_1"}' -SignInSlot $script:slot -OnStatus $onStatus
+        @($script:slotOwners) | Should -Be @('1', '1')
+        $script:waitOwner | Should -Be ''
+        $script:downloadOwner | Should -Be ''
+        Test-TriageSignInBusy -Slot $script:slot | Should -BeFalse
+        @(Get-TriageInvestigationBoard -Slot $script:slot).phase | Should -Be @('downloading')
+        $result.signInOrder | Should -Be @('exchange-signin', 'exchange-pull', 'graph-signin', 'graph-pull')
+    }
+
+    It 'does not disconnect every Exchange connection while another ticket is still on the board' {
+        Import-Module (Join-Path (Split-Path $PSScriptRoot -Parent) 'Modules\TriageSignInSlot.psm1') -Force
+        $script:slot = New-TriageSignInSlot
+        Set-TriageInvestigationPhase -Slot $script:slot -TicketId '1917430' -Company 'Contoso' -Phase 'downloading' -Detail 'Downloading Exchange Online logs.'
+        $script:slotOwners = New-Object System.Collections.Generic.List[string]
+        $script:disconnects = New-Object System.Collections.Generic.List[string]
+        InModuleScope EmailTriage {
+            if (-not (Get-Command Get-ConnectionInformation -ErrorAction SilentlyContinue)) {
+                function script:Get-ConnectionInformation { }
+            }
+            if (-not (Get-Command Disconnect-ExchangeOnline -ErrorAction SilentlyContinue)) {
+                function script:Disconnect-ExchangeOnline { [CmdletBinding(SupportsShouldProcess)] param($ConnectionId) }
+            }
+        }
+        Mock -ModuleName EmailTriage Get-ConnectionInformation {
+            @([pscustomobject]@{ TenantID = 'tenant-id'; ConnectionId = 'conn-1'; State = 'Connected' })
+        }
+        Mock -ModuleName EmailTriage Disconnect-ExchangeOnline {
+            param($ConnectionId, $Confirm)
+            if ($ConnectionId) { [void]$script:disconnects.Add([string]$ConnectionId) }
+            else { [void]$script:disconnects.Add('all') }
+        }
+        [void](Invoke-PlannedPullWithFakes -Logs @('IncludeSignInLogs') -Premium { $true } -GraphReply 'REMEDIATE_BEC:{"PullNotes":[],"GraphSignInCount":1,"SignIns":[],"McpCase":"Contoso_Ticket_1"}' -SignInSlot $script:slot)
+        $script:disconnects | Should -Be @('conn-1')
+    }
+
+    It 'falls back to unified audit sign-ins with a licensing note when Graph has no Entra ID P1/P2' {
+        $result = Invoke-PlannedPullWithFakes -Logs @('IncludeSignInLogs') -Premium { $false } -GraphReply 'REMEDIATE_BEC:{}'
+        @($script:calls | Where-Object { $_ -like 'worker*graph=True*' }).Count | Should -Be 0
+        $result.collectedLogs | Should -Be @('ualsignins')
+        $result.signInSources | Should -Be @('unified audit log')
+        $result.graphSignInsLicensed | Should -BeFalse
+        $result.signInNote | Should -Be 'Sign-in source: the unified audit log (3 events). Graph sign-in logs need Entra ID P1/P2; this tenant does not have it. Download the interactive sign-in log from the Entra portal and upload that CSV on this review.'
+        ($result.PullNotes -join "`n") | Should -Not -Match 'Graph sign-in failed'
+    }
+
+    It 'recognizes the non-premium Graph error when the license list could not be read' {
+        $result = Invoke-PlannedPullWithFakes -Logs @('IncludeSignInLogs') -Premium { $null } -GraphReply 'REMEDIATE_BEC:{"PullNotes":["Graph sign-in logs need Entra ID P1/P2; this tenant does not have it, so Graph sign-ins were not pulled."],"SignInsNonPremium":true,"GraphSignInCount":0}'
+        $result.collectedLogs | Should -Be @('ualsignins')
+        $result.graphSignInsLicensed | Should -BeFalse
+        $result.signInNote | Should -Match 'need Entra ID P1/P2; this tenant does not have it. Download the interactive sign-in log from the Entra portal and upload that CSV on this review'
+    }
+
+    It 'keeps going with Graph when the Exchange sign-in fails, and redacts the reason' {
+        $result = Invoke-PlannedPullWithFakes -Logs @('IncludeSignInLogs', 'IncludeInboxRules') -Premium { $true } -GraphReply 'REMEDIATE_BEC:{"PullNotes":[],"GraphSignInCount":4,"McpCase":"Contoso_Ticket_1"}' -ExchangeFails
+        @($script:calls | Where-Object { $_ -like 'worker*exchange=True*' }).Count | Should -Be 0
+        $result.exchangeSignIn.ok | Should -BeFalse
+        $result.exchangeSignIn.error | Should -Be 'AADSTS65001: The user or administrator has not consented. User: <keeper account>'
+        $result.PullNotes[0] | Should -Be 'Exchange Online sign-in failed: AADSTS65001: The user or administrator has not consented. User: <keeper account>. Not pulled because of that: unified audit sign-in events, inbox rules.'
+        $result.collectedLogs | Should -Be @('signins')
+        $result.signInSources | Should -Be @('Graph')
+        $result.PSObject.Properties['InboxRules'] | Should -BeNullOrEmpty
+        @($result.planStatus | ForEach-Object { '{0}={1}' -f $_.key, $_.status }) | Should -Be @('IncludeSignInLogs=collected', 'IncludeInboxRules=not-collected')
+        $result.planStatus[1].reason | Should -Be 'Exchange Online sign-in failed: AADSTS65001: The user or administrator has not consented. User: <keeper account>'
+    }
+
+    It 'downloads MFA coverage, conditional access, and directory audit with the existing Graph helpers' {
+        Mock -ModuleName EmailTriage Get-MfaCoverageReport {
+            [void]$script:calls.Add('mfa-coverage')
+            @{
+                SecurityDefaultsEnabled = $true
+                CAPoliciesRequireMfa    = $false
+                Users                   = @([pscustomobject]@{ PerUserMfaEnabled = $true; CARequiresMfa = $false; MfaCovered = $true })
+            }
+        }
+        Mock -ModuleName EmailTriage Get-UserSecurityGroupsReport {
+            [void]$script:calls.Add('security-groups')
+            @([pscustomobject]@{ DisplayName = 'Alex'; UserPrincipalName = 'user@contoso.com'; GroupsAndRoles = 'Global Administrator' })
+        }
+        Mock -ModuleName EmailTriage Get-ConditionalAccessPolicies {
+            [void]$script:calls.Add('ca-policies')
+            @([pscustomobject]@{ DisplayName = 'Require MFA'; State = 'enabled'; RiskLevel = 'Low'; Analysis = @{ SuspiciousIndicators = @('Policy applies to ALL users') } })
+        }
+        Mock -ModuleName EmailTriage Get-GraphAuditLogs {
+            [void]$script:calls.Add("directory-audit days=$DaysBack")
+            @([pscustomobject]@{ ActivityDateTime = '2026-11-01T12:00:00Z'; ActivityDisplayName = 'Reset user password'; Category = 'UserManagement'; Result = 'success'; InitiatedByUPN = 'admin@contoso.com'; TargetResources = 'Alex' })
+        }
+        $result = Invoke-PlannedPullWithFakes -Logs @('IncludeMfaCoverage', 'IncludeConditionalAccessPolicies', 'IncludeAuditLogs') -Premium { $true } -GraphReply 'REMEDIATE_BEC:{}'
+        @($script:calls) | Should -Be @(
+            'keeper',
+            'exchange-token material=True',
+            'exchange-connect',
+            'wait-next-code',
+            'graph-token material=True',
+            'mfa-coverage',
+            'security-groups',
+            'ca-policies',
+            'directory-audit days=7'
+        )
+        @($result.planStatus | ForEach-Object { '{0}={1}' -f $_.key, $_.status }) | Should -Be @(
+            'IncludeMfaCoverage=collected',
+            'IncludeConditionalAccessPolicies=collected',
+            'IncludeAuditLogs=collected'
+        )
+        $result.mcpSources | Should -Be @()
+        ($result.PullNotes -join "`n") | Should -Not -Match 'cannot select'
+        $result.MfaPosture.securityDefaults | Should -Be 'True'
+        $result.MfaPosture.covered | Should -Be 'True'
+        $result.SecurityGroups[0].groups | Should -Be 'Global Administrator'
+        $result.ConditionalAccessPolicies[0].displayName | Should -Be 'Require MFA'
+        $result.ConditionalAccessPolicies[0].indicators | Should -Be 'Policy applies to ALL users'
+        $result.DirectoryAudits[0].activity | Should -Be 'Reset user password'
+        $facts = [ordered]@{
+            mailbox                    = 'user@contoso.com'
+            pullNotes                  = @($result.PullNotes)
+            mfaPosture                 = $result.MfaPosture
+            securityGroups             = @($result.SecurityGroups)
+            conditionalAccessPolicies  = @($result.ConditionalAccessPolicies)
+            directoryAudits            = @($result.DirectoryAudits)
+        }
+        $brief = New-TriageBecReviewBrief -Facts ([pscustomobject]$facts)
+        $brief | Should -Match 'Per-user MFA: True'
+        $brief | Should -Match 'Security Defaults: True'
+        $brief | Should -Match 'Global Administrator'
+        $brief | Should -Match 'Require MFA enabled Low'
+        $brief | Should -Match 'Policy applies to ALL users'
+        $brief | Should -Match 'Reset user password'
+        $brief | Should -Not -Match 'cannot select'
+        $brief | Should -Not -Match 'IncludeMfaCoverage|IncludeConditionalAccessPolicies|IncludeAuditLogs'
+    }
+}
+
+Describe 'Downloader error text' {
+    It 'reads a real error and does not throw when the error variable has no Exception property' {
+        InModuleScope EmailTriage {
+            $caught = [System.Management.Automation.CmdletInvocationException]::new('Resource user@contoso.com does not exist or one of its queried reference-property objects are not present.')
+            $errors = [System.Collections.ArrayList]::new()
+            [void]$errors.Add($caught)
+            $fromException = Get-TriageDownloaderError -Errors $errors
+            $fromException | Should -Be 'Resource <account> does not exist or one of its queried reference-property objects are not present.'
+
+            $fromString = Get-TriageDownloaderError -Errors 'Lookup failed for user@contoso.com'
+            $fromString | Should -Be 'Lookup failed for <account>'
+
+            $fromTable = Get-TriageDownloaderError -Errors @{ Users = @(); SecurityDefaultsEnabled = $true }
+            $fromCustom = Get-TriageDownloaderError -Errors ([pscustomobject]@{ Ok = $true })
+            $fromTable | Should -Be ''
+            $fromCustom | Should -Be ''
+
+            $record = $null
+            try { throw 'Graph refused user@contoso.com' } catch { $record = $_ }
+            $fromRecord = Get-TriageDownloaderError -Errors @($record)
+            $fromRecord | Should -Be 'Graph refused <account>'
         }
     }
 }

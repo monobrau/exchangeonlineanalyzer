@@ -23,6 +23,46 @@ $script:TriageThreatCat = @{
 
 $script:TriageMemberberryDoc = @{}
 
+function Get-TriageDocumentsFolder {
+    if (Get-Command Get-EoaDocumentsFolder -ErrorAction SilentlyContinue) {
+        return (Get-EoaDocumentsFolder)
+    }
+    $docs = [Environment]::GetFolderPath('MyDocuments')
+    if (-not [string]::IsNullOrWhiteSpace($docs)) { return $docs }
+    $home = [string]$env:HOME
+    if ([string]::IsNullOrWhiteSpace($home)) { $home = '/var/lib/exchangeonlineanalyzer' }
+    return (Join-Path $home 'Documents')
+}
+
+function Test-TriagePathUsable {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    if ([System.IO.Path]::DirectorySeparatorChar -eq '/' -and $Path -match '^[A-Za-z]:[\\/]') { return $false }
+    try { return [bool](Test-Path -LiteralPath $Path -ErrorAction SilentlyContinue) } catch { return $false }
+}
+
+function Get-TriageMemberberryDefaultRoot {
+    if (Get-Command Get-AppSettings -ErrorAction SilentlyContinue) {
+        try {
+            $settings = Get-AppSettings
+            $configured = [string]$settings.MemberberryPath
+            if ((Test-TriagePathUsable $configured) -and (Test-TriagePathUsable (Join-Path $configured 'config.json'))) {
+                return $configured
+            }
+        } catch { }
+    }
+    if ($env:MEMBERBERRY_ROOT -and (Test-TriagePathUsable $env:MEMBERBERRY_ROOT)) {
+        return $env:MEMBERBERRY_ROOT
+    }
+    if ([System.IO.Path]::DirectorySeparatorChar -eq '/') {
+        foreach ($candidate in @('/opt/memberberry', '/var/lib/memberberry')) {
+            if (Test-TriagePathUsable (Join-Path $candidate 'config.json')) { return $candidate }
+        }
+        return '/opt/memberberry'
+    }
+    return 'C:\Git\memberberry'
+}
+
 function Get-TriageProp {
     param($Obj, [string[]]$Names)
     if ($null -eq $Obj) { return $null }
@@ -51,6 +91,21 @@ function Get-TriageProp {
         if (-not [string]::IsNullOrWhiteSpace([string]$value)) { return $value }
     }
     return $null
+}
+
+# A list key that is present, even when empty, was pulled. A missing key was not collected.
+function Test-TriageFactListed {
+    param($Obj, [string[]]$Names)
+    if ($null -eq $Obj) { return $false }
+    foreach ($n in $Names) {
+        if ($Obj -is [System.Collections.IDictionary]) {
+            if ($Obj.Contains($n) -and $null -ne $Obj[$n]) { return $true }
+            continue
+        }
+        $p = $Obj.PSObject.Properties[$n]
+        if ($p -and $null -ne $p.Value) { return $true }
+    }
+    return $false
 }
 
 function ConvertTo-TriageArray {
@@ -440,6 +495,18 @@ function ConvertTo-TriagePresentedTime {
         return $dt.ToLocalTime().ToString('yyyy-MM-dd h:mm tt')
     }
     return $trimmed
+}
+
+function ConvertTo-TriageCentralTicketText {
+    param([string]$Text)
+    $raw = [string]$Text
+    if (-not $raw.Trim()) { return $raw }
+    return [regex]::Replace($raw, '\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?', {
+            param($Match)
+            $shown = ConvertTo-TriagePresentedTime $Match.Value
+            if ($shown -and $shown -ne $Match.Value) { return ('{0} Central' -f $shown) }
+            return $Match.Value
+        })
 }
 
 function Get-TriageDnsHost {
@@ -1059,7 +1126,7 @@ function Get-TriagePackRoot {
     $safe = $CompanyName
     if ([string]::IsNullOrWhiteSpace($safe)) { $safe = 'UnknownCompany' }
     $safe = ($safe -replace '[^\w\-. ]', '_').Trim()
-    $docs = [Environment]::GetFolderPath('MyDocuments')
+    $docs = Get-TriageDocumentsFolder
     $root = Join-Path (Join-Path (Join-Path $docs 'ExchangeOnlineAnalyzer') 'SecurityInvestigation') $safe
     return $root
 }
@@ -1350,7 +1417,7 @@ function Set-TriageVerdictOverride {
 function Get-TriagePacks {
     param([string]$Root = '')
     if (-not $Root) {
-        $docs = [Environment]::GetFolderPath('MyDocuments')
+        $docs = Get-TriageDocumentsFolder
         $Root = Join-Path (Join-Path $docs 'ExchangeOnlineAnalyzer') 'SecurityInvestigation'
     }
     if (-not (Test-Path -LiteralPath $Root)) { return @() }
@@ -2036,7 +2103,7 @@ function Invoke-TriageRemediation {
         [string[]]$VipNames = @()
     )
     $resolved = [IO.Path]::GetFullPath($Folder)
-    $docs = [Environment]::GetFolderPath('MyDocuments')
+    $docs = Get-TriageDocumentsFolder
     $root = [IO.Path]::GetFullPath((Join-Path (Join-Path $docs 'ExchangeOnlineAnalyzer') 'SecurityInvestigation'))
     if (-not $resolved.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { throw 'Triage folder must be under Documents\ExchangeOnlineAnalyzer\SecurityInvestigation' }
     if ((Split-Path $resolved -Leaf) -notmatch '^Triage_') { throw 'Not a triage pack folder' }
@@ -2600,8 +2667,8 @@ function ConvertFrom-TriageAiResponse {
 
 function Get-TriageEvidenceRules {
     return @'
-Never conclude true positive without concrete supporting evidence in the pulled data. An alert, a suspicion, a failed sign-in, or an empty result is not that evidence. When the evidence is inconclusive, do not declare a true positive. Ask the client to confirm whether the activity was theirs or authorized. The verdict and the client email should ask the client first.
-Never recommend or suggest a password reset, a password change, or signing the user out everywhere in place of a password reset, unless specific evidence supports compromise. That evidence is a malicious sign-in, a malicious inbox rule, or confirmed credential exposure. Failed attempts alone are not enough. A password found in a breach list is confirmed credential exposure.
+Never conclude true positive without concrete supporting evidence in the pulled data. An alert, a suspicion, a failed sign-in, or an empty result is not that evidence. When the evidence is not enough, the conclusion is Next steps. Do not call that a true positive.
+Do not recommend a password reset, a password change, or signing the user out as something this check did. Those stay a person's decision. The note may say a tech should consider them only inside Next steps.
 '@.Trim()
 }
 
@@ -2897,7 +2964,7 @@ function Get-TriageBecWindow {
     if ($spanDays -lt $MinimumDays) { $spanDays = $MinimumDays }
     if ($spanDays -gt $MaximumDays) { $spanDays = $MaximumDays }
     $startUtc = $endUtc.AddDays(-$spanDays)
-    $tz = Get-TriageLocalZoneLabel
+    $tz = 'Central'
     $startLocal = $startUtc.ToLocalTime().ToString('yyyy-MM-dd h:mm tt')
     $endLocal = $endUtc.ToLocalTime().ToString('yyyy-MM-dd h:mm tt')
     $note = if ($hadTime) {
@@ -3030,8 +3097,12 @@ function Test-TriageInvestigatorAppText {
 }
 
 function Add-TriageBecFactLines {
-    param($Builder, [string]$Title, $Rows, [int]$Max = 25, [scriptblock]$Format)
+    param($Builder, [string]$Title, $Rows, [int]$Max = 25, [scriptblock]$Format, [switch]$NotCollected)
     [void]$Builder.AppendLine($Title)
+    if ($NotCollected) {
+        [void]$Builder.AppendLine((Get-TriageNotCollectedLine))
+        return
+    }
     $count = 0
     foreach ($row in @(ConvertTo-TriageArray $Rows)) {
         if (-not $row) { continue }
@@ -3042,6 +3113,34 @@ function Add-TriageBecFactLines {
         $count++
     }
     if (-not $count) { [void]$Builder.AppendLine('- none') }
+}
+
+function Test-TriagePlanAsked {
+    param($Facts, [string[]]$Keys, [string]$Phrase = '')
+    $blob = New-Object System.Text.StringBuilder
+    foreach ($name in @('planLogs', 'PlanLogs', 'logPlanNote', 'LogPlanNote')) {
+        $value = Get-TriageProp $Facts @($name)
+        if ($value) { [void]$blob.Append(' '); [void]$blob.Append([string]$value) }
+    }
+    foreach ($note in @(ConvertTo-TriageArray (Get-TriageProp $Facts @('pullNotes', 'PullNotes')))) {
+        [void]$blob.Append(' '); [void]$blob.Append([string]$note)
+    }
+    $text = $blob.ToString()
+    foreach ($key in @($Keys)) {
+        if ($key -and $text -match [regex]::Escape([string]$key)) { return $true }
+    }
+    if ($Phrase -and $text -match $Phrase) { return $true }
+    return $false
+}
+
+function Test-TriageShowSection {
+    param($Facts, [string[]]$Names, [string[]]$Keys, [string]$Phrase = '')
+    if (Test-TriageFactListed $Facts $Names) { return $true }
+    return (Test-TriagePlanAsked -Facts $Facts -Keys $Keys -Phrase $Phrase)
+}
+
+function Get-TriageNotCollectedLine {
+    return '- not collected in this pull, so this is not a clean result'
 }
 
 function Get-TriageRiverRunGuidanceRule {
@@ -3144,6 +3243,8 @@ function New-TriageBecReviewBrief {
     if ([string]::IsNullOrWhiteSpace($mailbox)) { throw 'Missing mailbox.' }
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.AppendLine(('Mailbox: {0}' -f $mailbox.Trim()))
+    $inventoryNote = [string](Get-TriageProp $Facts @('inventoryNote', 'InventoryNote'))
+    if ($inventoryNote.Trim()) { [void]$sb.AppendLine($inventoryNote.Trim()) }
     [void]$sb.AppendLine('Inbox rules:')
     $ruleCount = 0
     foreach ($rule in @(ConvertTo-TriageArray (Get-TriageProp $Facts @('rules', 'Rules')))) {
@@ -3169,7 +3270,8 @@ function New-TriageBecReviewBrief {
         [void]$sb.AppendLine(('- {0}: {1}' -f $(if ($name.Trim()) { $name.Trim() } else { 'unnamed rule' }), $extra))
         $ruleCount++
     }
-    if (-not $ruleCount) { [void]$sb.AppendLine('- none') }
+    if (-not (Test-TriageFactListed $Facts @('rules', 'Rules'))) { [void]$sb.AppendLine((Get-TriageNotCollectedLine)) }
+    elseif (-not $ruleCount) { [void]$sb.AppendLine('- none') }
     [void]$sb.AppendLine('Forwarding:')
     $fwdCount = 0
     foreach ($row in @(ConvertTo-TriageArray (Get-TriageProp $Facts @('forwards', 'Forwards')))) {
@@ -3180,7 +3282,9 @@ function New-TriageBecReviewBrief {
         [void]$sb.AppendLine(('- {0} {1}' -f $(if ($field.Trim()) { $field.Trim() } else { 'forward' }), $address.Trim()))
         $fwdCount++
     }
-    if (-not $fwdCount) { [void]$sb.AppendLine('- none') }
+    if (-not (Test-TriageFactListed $Facts @('forwards', 'Forwards'))) { [void]$sb.AppendLine((Get-TriageNotCollectedLine)) }
+    elseif (-not $fwdCount) { [void]$sb.AppendLine('- none') }
+    if (Test-TriageShowSection -Facts $Facts -Names @('delegates', 'Delegates') -Phrase '(?i)\bdelegat') {
     [void]$sb.AppendLine('Delegates:')
     $delCount = 0
     foreach ($row in @(ConvertTo-TriageArray (Get-TriageProp $Facts @('delegates', 'Delegates')))) {
@@ -3191,12 +3295,27 @@ function New-TriageBecReviewBrief {
         [void]$sb.AppendLine(('- {0} {1}' -f $(if ($right.Trim()) { $right.Trim() } else { 'delegate' }), $user.Trim()))
         $delCount++
     }
-    if (-not $delCount) { [void]$sb.AppendLine('- none') }
+    if (-not (Test-TriageFactListed $Facts @('delegates', 'Delegates'))) {
+        if (Test-TriagePlanAsked -Facts $Facts -Phrase '(?i)\bdelegat') { [void]$sb.AppendLine((Get-TriageNotCollectedLine)) }
+    }
+    elseif (-not $delCount) { [void]$sb.AppendLine('- none') }
+    }
     $windowNote = [string](Get-TriageProp $Facts @('windowNote', 'WindowNote'))
     if ($windowNote.Trim()) { [void]$sb.AppendLine($windowNote.Trim()) }
+    [void]$sb.AppendLine('Security posture:')
+    $postureError = [string](Get-TriageProp $Facts @('mfaPostureError', 'MfaPostureError'))
     $posture = Get-TriageProp $Facts @('mfaPosture', 'MfaPosture')
-    if ($posture) {
-        [void]$sb.AppendLine('MFA posture:')
+    if ($postureError.Trim()) {
+        [void]$sb.AppendLine(('- {0}' -f $postureError.Trim()))
+    }
+    elseif (-not (Test-TriageFactListed $Facts @('mfaPosture', 'MfaPosture'))) {
+        [void]$sb.AppendLine((Get-TriageNotCollectedLine))
+    }
+    elseif (-not $posture) {
+        [void]$sb.AppendLine('- none')
+    }
+    else {
+        $postureLines = 0
         foreach ($pair in @(
                 @('perUser', 'PerUser', 'Per-user MFA'),
                 @('securityDefaults', 'SecurityDefaults', 'Security Defaults'),
@@ -3206,13 +3325,66 @@ function New-TriageBecReviewBrief {
             $value = Get-TriageProp $posture @($pair[0], $pair[1])
             if ($null -eq $value -or [string]::IsNullOrWhiteSpace([string]$value)) { continue }
             [void]$sb.AppendLine(('- {0}: {1}' -f $pair[2], $value))
+            $postureLines++
         }
+        if (-not $postureLines) { [void]$sb.AppendLine('- none') }
         $defaultsOn = [string](Get-TriageProp $posture @('securityDefaults', 'SecurityDefaults'))
         if ($defaultsOn -match '(?i)^true$') {
             [void]$sb.AppendLine('- Security Defaults is on, so Microsoft already enforces MFA for this tenant. Conditional Access requires MFA being False is normal in that case and is not a gap. Do not say MFA is missing, off, or not required for every sign-in. Do not recommend turning MFA on, stronger or additional MFA, tightening sign-in security, or Conditional Access; a tenant on Security Defaults usually does not have the license for Conditional Access. Do not comment on how many methods are registered.')
         }
     }
-    Add-TriageBecFactLines -Builder $sb -Title 'MFA methods:' -Rows (Get-TriageProp $Facts @('authMethods', 'AuthMethods')) -Format {
+    $groupError = [string](Get-TriageProp $Facts @('securityGroupsError', 'SecurityGroupsError'))
+    if ($groupError.Trim()) {
+        [void]$sb.AppendLine('Security groups:')
+        [void]$sb.AppendLine(('- {0}' -f $groupError.Trim()))
+    }
+    else {
+        Add-TriageBecFactLines -Builder $sb -Title 'Security groups:' -Rows (Get-TriageProp $Facts @('securityGroups', 'SecurityGroups')) -NotCollected:(-not (Test-TriageFactListed $Facts @('securityGroups', 'SecurityGroups'))) -Format {
+            param($row)
+            $who = [string](Get-TriageProp $row @('userPrincipalName', 'UserPrincipalName', 'displayName', 'DisplayName'))
+            $groups = [string](Get-TriageProp $row @('groups', 'Groups', 'groupsAndRoles', 'GroupsAndRoles'))
+            if (-not $who -and -not $groups) { return '' }
+            return ('{0} {1}' -f $who, $groups).Trim()
+        }
+    }
+    $caError = [string](Get-TriageProp $Facts @('conditionalAccessError', 'ConditionalAccessError'))
+    if ($caError.Trim()) {
+        [void]$sb.AppendLine('Conditional Access policies:')
+        [void]$sb.AppendLine(('- {0}' -f $caError.Trim()))
+    }
+    else {
+        Add-TriageBecFactLines -Builder $sb -Title 'Conditional Access policies:' -Rows (Get-TriageProp $Facts @('conditionalAccessPolicies', 'ConditionalAccessPolicies')) -NotCollected:(-not (Test-TriageFactListed $Facts @('conditionalAccessPolicies', 'ConditionalAccessPolicies'))) -Format {
+            param($row)
+            $name = [string](Get-TriageProp $row @('displayName', 'DisplayName'))
+            $state = [string](Get-TriageProp $row @('state', 'State'))
+            $risk = [string](Get-TriageProp $row @('riskLevel', 'RiskLevel'))
+            $indicators = [string](Get-TriageProp $row @('indicators', 'Indicators'))
+            if (-not $name -and -not $state) { return '' }
+            return ('{0} {1} {2} {3}' -f $name, $state, $risk, $indicators).Trim()
+        }
+    }
+    $auditError = [string](Get-TriageProp $Facts @('directoryAuditsError', 'DirectoryAuditsError'))
+    if ($auditError.Trim()) {
+        [void]$sb.AppendLine('Directory audit logs:')
+        [void]$sb.AppendLine(('- {0}' -f $auditError.Trim()))
+    }
+    else {
+        Add-TriageBecFactLines -Builder $sb -Title 'Directory audit logs:' -Rows (Get-TriageProp $Facts @('directoryAudits', 'DirectoryAudits')) -Max 40 -NotCollected:(-not (Test-TriageFactListed $Facts @('directoryAudits', 'DirectoryAudits'))) -Format {
+            param($row)
+            $when = ConvertTo-TriagePresentedTime (Get-TriageProp $row @('created', 'Created', 'activityDateTime', 'ActivityDateTime'))
+            $activity = [string](Get-TriageProp $row @('activity', 'Activity', 'activityDisplayName', 'ActivityDisplayName'))
+            $category = [string](Get-TriageProp $row @('category', 'Category'))
+            $result = [string](Get-TriageProp $row @('result', 'Result'))
+            $user = [string](Get-TriageProp $row @('user', 'User', 'initiatedByUPN', 'InitiatedByUPN'))
+            $target = [string](Get-TriageProp $row @('target', 'Target', 'targetResources', 'TargetResources'))
+            if (-not $activity -and -not $user -and -not $target) { return '' }
+            if ($target.Length -gt 120) { $target = $target.Substring(0, 120) }
+            $changed = [string](Get-TriageProp $row @('modifiedProperties', 'ModifiedProperties'))
+            return ('{0} {1} {2} {3} {4} {5} {6}' -f $when, $category, $activity, $user, $target, $result, $changed).Trim()
+        }
+    }
+    if (Test-TriageShowSection -Facts $Facts -Names @('authMethods', 'AuthMethods') -Phrase '(?i)mfa methods|authentication methods') {
+    Add-TriageBecFactLines -Builder $sb -Title 'MFA methods:' -Rows (Get-TriageProp $Facts @('authMethods', 'AuthMethods')) -NotCollected:(-not (Test-TriageFactListed $Facts @('authMethods', 'AuthMethods'))) -Format {
         param($row)
         $type = [string](Get-TriageProp $row @('type', 'Type'))
         $created = ConvertTo-TriagePresentedTime (Get-TriageProp $row @('created', 'Created'))
@@ -3220,7 +3392,9 @@ function New-TriageBecReviewBrief {
         if (-not $type -and -not $detail) { return '' }
         return ('{0} created {1} {2}' -f $type, $(if ($created) { $created } else { 'unknown' }), $detail).Trim()
     }
-    Add-TriageBecFactLines -Builder $sb -Title 'Registered devices:' -Rows (Get-TriageProp $Facts @('devices', 'Devices')) -Format {
+    }
+    if (Test-TriageShowSection -Facts $Facts -Names @('devices', 'Devices') -Phrase '(?i)registered devices') {
+    Add-TriageBecFactLines -Builder $sb -Title 'Registered devices:' -Rows (Get-TriageProp $Facts @('devices', 'Devices')) -NotCollected:(-not (Test-TriageFactListed $Facts @('devices', 'Devices'))) -Format {
         param($row)
         $name = [string](Get-TriageProp $row @('displayName', 'DisplayName'))
         $os = [string](Get-TriageProp $row @('operatingSystem', 'OperatingSystem'))
@@ -3228,14 +3402,18 @@ function New-TriageBecReviewBrief {
         if (-not $name -and -not $os) { return '' }
         return ('{0} {1} last sign-in {2}' -f $name, $os, $(if ($seen) { $seen } else { 'unknown' })).Trim()
     }
-    Add-TriageBecFactLines -Builder $sb -Title 'Intune devices:' -Rows (Get-TriageProp $Facts @('intune', 'Intune')) -Format {
+    }
+    if (Test-TriageShowSection -Facts $Facts -Names @('intune', 'Intune') -Phrase '(?i)\bintune\b') {
+    Add-TriageBecFactLines -Builder $sb -Title 'Intune devices:' -Rows (Get-TriageProp $Facts @('intune', 'Intune')) -NotCollected:(-not (Test-TriageFactListed $Facts @('intune', 'Intune'))) -Format {
         param($row)
         $name = [string](Get-TriageProp $row @('deviceName', 'DeviceName', 'displayName', 'DisplayName'))
         $seen = ConvertTo-TriagePresentedTime (Get-TriageProp $row @('lastSync', 'LastSync', 'lastSyncDateTime'))
         if (-not $name -or $name -eq '(none)') { return '' }
         return ('{0} last sync {1}' -f $name, $(if ($seen) { $seen } else { 'unknown' }))
     }
-    Add-TriageBecFactLines -Builder $sb -Title 'OAuth consents:' -Rows (Get-TriageProp $Facts @('oauth', 'Oauth')) -Format {
+    }
+    if (Test-TriageShowSection -Facts $Facts -Names @('oauth', 'Oauth') -Keys @('IncludeOAuth') -Phrase '(?i)oauth|consent') {
+    Add-TriageBecFactLines -Builder $sb -Title 'OAuth consents:' -Rows (Get-TriageProp $Facts @('oauth', 'Oauth')) -NotCollected:(-not (Test-TriageFactListed $Facts @('oauth', 'Oauth'))) -Format {
         param($row)
         $app = [string](Get-TriageProp $row @('app', 'App', 'displayName', 'DisplayName'))
         $scope = [string](Get-TriageProp $row @('scope', 'Scope', 'scopes', 'Scopes'))
@@ -3243,20 +3421,26 @@ function New-TriageBecReviewBrief {
         if ($scope.Length -gt 120) { $scope = $scope.Substring(0, 120) }
         return ('{0} {1}' -f $app, $scope).Trim()
     }
-    Add-TriageBecFactLines -Builder $sb -Title 'Directory roles:' -Rows (Get-TriageProp $Facts @('roles', 'Roles')) -Format {
+    }
+    if (Test-TriageShowSection -Facts $Facts -Names @('roles', 'Roles') -Phrase '(?i)directory roles') {
+    Add-TriageBecFactLines -Builder $sb -Title 'Directory roles:' -Rows (Get-TriageProp $Facts @('roles', 'Roles')) -NotCollected:(-not (Test-TriageFactListed $Facts @('roles', 'Roles'))) -Format {
         param($row)
         $name = [string](Get-TriageProp $row @('name', 'Name', 'role', 'Role', 'displayName', 'DisplayName'))
         if (-not $name) { return '' }
         return $name
     }
-    Add-TriageBecFactLines -Builder $sb -Title 'App registrations created in the window:' -Rows (Get-TriageProp $Facts @('apps', 'Apps')) -Format {
+    }
+    if (Test-TriageShowSection -Facts $Facts -Names @('apps', 'Apps') -Keys @('IncludeAppRegistrations') -Phrase '(?i)app registration') {
+    Add-TriageBecFactLines -Builder $sb -Title 'App registrations created in the window:' -Rows (Get-TriageProp $Facts @('apps', 'Apps')) -NotCollected:(-not (Test-TriageFactListed $Facts @('apps', 'Apps'))) -Format {
         param($row)
         $name = [string](Get-TriageProp $row @('displayName', 'DisplayName'))
         $created = ConvertTo-TriagePresentedTime (Get-TriageProp $row @('created', 'Created'))
         if (-not $name -or (Test-TriageInvestigatorAppText $name)) { return '' }
         return ('{0} created {1}' -f $name, $(if ($created) { $created } else { 'unknown' }))
     }
-    Add-TriageBecFactLines -Builder $sb -Title 'Transport rules (new, undated, or mail-routing):' -Rows (Get-TriageProp $Facts @('transport', 'Transport')) -Max 40 -Format {
+    }
+    if (Test-TriageShowSection -Facts $Facts -Names @('transport', 'Transport') -Phrase '(?i)transport rule') {
+    Add-TriageBecFactLines -Builder $sb -Title 'Transport rules (new, undated, or mail-routing):' -Rows (Get-TriageProp $Facts @('transport', 'Transport')) -Max 40 -NotCollected:(-not (Test-TriageFactListed $Facts @('transport', 'Transport'))) -Format {
         param($row)
         $name = [string](Get-TriageProp $row @('name', 'Name'))
         $state = [string](Get-TriageProp $row @('state', 'State'))
@@ -3266,7 +3450,9 @@ function New-TriageBecReviewBrief {
         if ($desc.Length -gt 180) { $desc = $desc.Substring(0, 180) }
         return ('{0} {1} changed {2} {3}' -f $name, $state, $(if ($when) { $when } else { 'unknown' }), $desc).Trim()
     }
-    Add-TriageBecFactLines -Builder $sb -Title 'Connectors (new, undated, or enabled outbound):' -Rows (Get-TriageProp $Facts @('connectors', 'Connectors')) -Max 30 -Format {
+    }
+    if (Test-TriageShowSection -Facts $Facts -Names @('connectors', 'Connectors') -Phrase '(?i)\bconnectors?\b') {
+    Add-TriageBecFactLines -Builder $sb -Title 'Connectors (new, undated, or enabled outbound):' -Rows (Get-TriageProp $Facts @('connectors', 'Connectors')) -Max 30 -NotCollected:(-not (Test-TriageFactListed $Facts @('connectors', 'Connectors'))) -Format {
         param($row)
         $name = [string](Get-TriageProp $row @('name', 'Name'))
         $direction = [string](Get-TriageProp $row @('direction', 'Direction'))
@@ -3277,6 +3463,12 @@ function New-TriageBecReviewBrief {
         if (-not $name) { return '' }
         return ('{0} {1} {2} created {3} hosts {4} domains {5}' -f $direction, $name, $enabled, $(if ($when) { $when } else { 'unknown' }), $hosts, $domains).Trim()
     }
+    }
+    $planNote = [string](Get-TriageProp $Facts @('logPlanNote', 'LogPlanNote'))
+    if ($planNote.Trim()) { [void]$sb.AppendLine(('Log plan: {0}' -f $planNote.Trim())) }
+    $mcpCaseText = [string](Get-TriageProp $Facts @('mcpCase', 'McpCase'))
+    $useMcpRaw = Get-TriageProp $Facts @('useMcpLogs', 'UseMcpLogs')
+    $skipLogRows = [bool]($mcpCaseText.Trim() -or ($useMcpRaw -eq $true) -or ([string]$useMcpRaw -match '^(?i)true$'))
     $auditFailed = $false
     foreach ($note in @(ConvertTo-TriageArray (Get-TriageProp $Facts @('pullNotes', 'PullNotes')))) {
         if ([string]$note -match 'Unknown remediation command|REMEDIATE_FAILED') { $auditFailed = $true; break }
@@ -3285,8 +3477,9 @@ function New-TriageBecReviewBrief {
         [void]$sb.AppendLine('Message trace, unified audit, DLP, file activity, security alerts, and sign-ins were not collected. The audit command was not recognized. Do not describe the mailbox as inactive from those sources.')
     }
     else {
-    $zoneLabel = Get-TriageLocalZoneLabel
+    $zoneLabel = 'Central'
     [void]$sb.AppendLine(('Log times are {0}.' -f $zoneLabel))
+    if (-not $skipLogRows) {
     Add-TriageBecFactLines -Builder $sb -Title ('Message trace ({0}):' -f $zoneLabel) -Rows (Get-TriageProp $Facts @('messageTrace', 'MessageTrace')) -Max 40 -Format {
         param($row)
         $when = ConvertTo-TriagePresentedTime (Get-TriageProp $row @('received', 'Received'))
@@ -3299,6 +3492,7 @@ function New-TriageBecReviewBrief {
         $size = [string](Get-TriageProp $row @('size', 'Size'))
         $sizeText = if ($size.Trim()) { "size $size" } else { '' }
         return ('{0} {1} -> {2} {3} {4} {5}' -f $when, $sender, $recip, $status, $subject, $sizeText).Trim()
+    }
     }
     $reported = @(ConvertTo-TriageArray (Get-TriageProp $Facts @('reportedMessages', 'ReportedMessages')))
     if ($reported.Count -gt 0) {
@@ -3329,6 +3523,7 @@ function New-TriageBecReviewBrief {
             $shown++
         }
     }
+    if (-not $skipLogRows) {
     Add-TriageBecFactLines -Builder $sb -Title ('Unified audit ({0}, not Exchange item aggregates):' -f $zoneLabel) -Rows (Get-TriageProp $Facts @('ual', 'Ual')) -Max 40 -Format {
         param($row)
         $when = ConvertTo-TriagePresentedTime (Get-TriageProp $row @('created', 'Created', 'creationDate', 'CreationDate'))
@@ -3340,6 +3535,7 @@ function New-TriageBecReviewBrief {
         if ((Test-TriageInvestigatorAppText $target) -or (Test-TriageInvestigatorAppText $user)) { return '' }
         if ($target.Length -gt 120) { $target = $target.Substring(0, 120) }
         return ('{0} {1} {2} {3} {4}' -f $when, $recordType, $op, $user, $target).Trim()
+    }
     }
     $sharingRows = Get-TriageProp $Facts @('sharing', 'Sharing')
     if ($null -ne $sharingRows) {
@@ -3392,6 +3588,30 @@ function New-TriageBecReviewBrief {
             return ('{0} {1} {2} {3}' -f $when, $severity, $category, $title).Trim()
         }
     }
+    $ualShown = @(ConvertTo-TriageArray (Get-TriageProp $Facts @('ualSignIns', 'UalSignIns')))
+    $ualTotal = [string](Get-TriageProp $Facts @('ualSignInCount', 'UalSignInCount'))
+    if ($ualShown.Count -or $ualTotal) {
+        [void]$sb.AppendLine(('Unified audit sign-ins (Central): {0} events in the window. The rows below are the alert window and a short baseline, not every event.' -f $(if ($ualTotal) { $ualTotal } else { [string]$ualShown.Count })))
+        if (-not $ualShown.Count) {
+            [void]$sb.AppendLine('- none')
+            $signInHint = '{0} {1}' -f [string](Get-TriageProp $Facts @('ticket', 'Ticket')), [string](Get-TriageProp $Facts @('logPlanNote', 'LogPlanNote'))
+            if ($ualTotal -match '^0$' -and $signInHint -match '(?i)brute|failed (logins?|sign-ins?|attempts?)') {
+                [void]$sb.AppendLine('Zero sign-in events during a reported failed-login burst is a collection gap, not a clean result.')
+            }
+        }
+        foreach ($row in @($ualShown | Select-Object -First 25)) {
+            if (-not $row) { continue }
+            $when = ConvertTo-TriagePresentedTime (Get-TriageProp $row @('Created', 'created'))
+            $who = [string](Get-TriageProp $row @('User', 'user'))
+            $ip = [string](Get-TriageProp $row @('IP', 'ip'))
+            $where = [string](Get-TriageProp $row @('Location', 'location'))
+            $app = [string](Get-TriageProp $row @('App', 'app'))
+            $result = [string](Get-TriageProp $row @('Result', 'result'))
+            $auth = [string](Get-TriageProp $row @('Auth', 'auth'))
+            [void]$sb.AppendLine(('- {0} {1} {2} {3} {4} {5} {6}' -f $when, $who, $ip, $where, $app, $result, $auth).Trim())
+        }
+    }
+    if (-not $skipLogRows) {
     Add-TriageBecFactLines -Builder $sb -Title ('Sign-ins ({0}):' -f $zoneLabel) -Rows (Get-TriageProp $Facts @('signIns', 'SignIns')) -Max 25 -Format {
         param($row)
         $when = ConvertTo-TriagePresentedTime (Get-TriageProp $row @('created', 'Created'))
@@ -3426,6 +3646,7 @@ function New-TriageBecReviewBrief {
         }
         return ('{0} {1} {2} {3} {4} {5}' -f $kind, $when, $ip, $where, $app, $result).Trim()
     }
+    }
     $blastRows = Get-TriageProp $Facts @('blasts', 'Blasts')
     if ($null -ne $blastRows) {
         [void]$sb.AppendLine('Outbound email blasts delivered from this mailbox:')
@@ -3444,11 +3665,29 @@ function New-TriageBecReviewBrief {
         }
         if (-not $blastShown) { [void]$sb.AppendLine('- none') }
     }
+    if ($skipLogRows) {
+        $missing = @(foreach ($pair in @(
+                    @('sharing', 'Sharing', 'sharing and OneDrive', 'IncludeSharePointSharing|IncludeSharePointActivity|IncludeOneDriveActivity|IncludeAnonymousSharePointSharing|IncludeSharePointFileSharingLinks'),
+                    @('files', 'Files', 'file activity', 'IncludeSharePointOneDriveFileActions|IncludeOneDriveActivity|IncludeSharePointActivity'),
+                    @('dlp', 'Dlp', 'DLP violations', 'IncludeDLPViolations'),
+                    @('alerts', 'Alerts', 'security alerts', 'IncludeSecurityAlerts'),
+                    @('blasts', 'Blasts', 'outbound email blasts', 'IncludeMessageTrace')
+                )) {
+                if ((Test-TriageFactListed $Facts @($pair[0], $pair[1]))) { continue }
+                if (-not (Test-TriagePlanAsked -Facts $Facts -Keys ($pair[3] -split '\|') -Phrase $pair[2])) { continue }
+                $pair[2]
+            })
+        if ($missing.Count) {
+            [void]$sb.AppendLine(('Not collected in this pull, so these are not clean results: {0}.' -f ($missing -join ', ')))
+        }
+    }
     }
     $pullNotes = Get-TriageProp $Facts @('pullNotes', 'PullNotes')
     foreach ($note in @(ConvertTo-TriageArray $pullNotes)) {
         $text = [string]$note
         if ($text -match 'Unknown remediation command|REMEDIATE_FAILED') { continue }
+        # MFA coverage, conditional access, and directory audit are Graph pulls. Never blame the audit command for them.
+        if ($text -match 'cannot select' -and $text -match 'IncludeMfaCoverage|IncludeConditionalAccessPolicies|IncludeAuditLogs') { continue }
         if ($text.Trim()) { [void]$sb.AppendLine($text.Trim()) }
     }
     $ticketNumber = [string](Get-TriageProp $Facts @('ticketNumber', 'TicketNumber'))
@@ -3456,7 +3695,7 @@ function New-TriageBecReviewBrief {
     if ($ticketNumber.Trim() -or $ticket.Trim()) {
         [void]$sb.AppendLine('Ticket (optional context):')
         if ($ticketNumber.Trim()) { [void]$sb.AppendLine(('Ticket number: {0}' -f $ticketNumber.Trim())) }
-        if ($ticket.Trim()) { [void]$sb.AppendLine((Get-TriageClippedText $ticket 4000)) }
+        if ($ticket.Trim()) { [void]$sb.AppendLine((Get-TriageClippedText (ConvertTo-TriageCentralTicketText $ticket) 4000)) }
         Add-TriageRiverRunGuidance -Builder $sb -Text $ticket
     }
     $company = [string](Get-TriageProp $Facts @('company', 'Company'))
@@ -3500,19 +3739,21 @@ function New-TriageBecReviewBrief {
 function Get-TriageBecReviewSystemPrompt {
     param([bool]$ConfirmedIncident)
     $system = @'
-The first line of the reply must be exactly one of these: VERDICT: true positive, VERDICT: false positive, VERDICT: authorized activity, or VERDICT: ask the client. true positive means the pulled data contains concrete evidence of malicious activity. false positive means the alert fired and the activity is not malicious. authorized activity means someone was allowed to do it. VERDICT: ask the client means the pulled data is inconclusive, so ask the client whether the activity was theirs or authorized. Do not use true positive for that case.
+The reply has two parts in this order. First a heading line Triage analysis, then the analysis. Then exactly one conclusion heading on its own line, chosen from the evidence: False positive, True positive, Authorized activity, or Next steps. False positive means the detection does not describe real suspicious activity. True positive means the activity is real and is not authorized. Do not reset passwords, revoke sessions, claim the ticket, or post to Manage. The next action stays written for a person. Authorized activity means the activity happened and is explained as expected or approved, such as the user traveling or using their own VPN. It is not a false positive. Next steps means the evidence is not enough to choose one of the other three. List the actions and do not invent a stronger verdict. Asking the client is Next steps, not its own verdict and not a true positive. Do not open the reply with VERDICT: ask the client. You may add recommendation lines after the conclusion: RECOMMEND: pull | one sentence, RECOMMEND: product | one sentence, or RECOMMEND: human | one sentence. A human line is not an app recommendation. You may add one line APP IMPROVEMENT: one sentence. That line is a product note. It does not start a pull, a sign-in, a password change, or a Manage write.
 EVIDENCE RULES
-You review one mailbox for malicious activity. Cover business email compromise, data exfiltration, DLP policy violations, and any other malicious activity the facts support. Use only the facts in the pack. If a section is not in the pack, do not say that source was checked and do not say none were found. A ticket may be included as context for what was reported. If no ticket is included, review the mailbox anyway. Memberberry client exceptions in the pack are reference for preferred names, VIP status, known tools, and known false positive patterns. They are not evidence that this incident happened. Do not copy another client's incident into this review. Say whether compromise, exfiltration, a DLP violation, or other malicious activity is supported, not supported, or unknown. Name which of those the facts support. An empty list was checked and had no rows. Say that it was checked. Do not tell anyone to collect unified audit, file sharing, DLP, or sign-in logs. The check downloads those. If the pack says a source was not collected, say that in one sentence. Do not treat a missing source as a clean result. REMEDIATE_FAILED:Unknown remediation command means the audit command did not run. Empty logs from that failure are not an inactive mailbox. Say that those sources were not collected, in one sentence, and do not write an operational note about reconciling the command. If the pack includes a collection gap, those named sources have not been checked for this tenant. Say that, and do not treat them as clean. A reported lead is the event to confirm or deny. While the named sources are absent, say the lead is still unchecked. If the pack includes reported messages opened from the mailbox, that is the suspicious mail itself. Judge that lead from the sender name, reply-to, authentication, links, and attachments in that section. Do not say the message content was not inspected. Links include addresses that were only in a link or image target, not only text the reader would see. A body that says it is zero-width characters has no visible text. Do not call that a tracking message unless a link is listed. Evidence includes inbox rules, forwarding, delegates, transport rules, mail connectors, new app registrations, new MFA methods, devices, Intune devices, OAuth consents, directory roles, message trace including large messages, unified audit including file downloads, sharing, and DLP, security alerts, and sign-ins. River Run Security Investigator is the app this check uses to pull logs. Ignore it. Do not mention it, and do not ask anyone to confirm who created it. If the pack lists an outbound email blast, say the subject and how many recipients were delivered. Do not paste those recipient addresses in the review. Log times in the pack are the technician local time, named in the pack. Write every time in that local time. Do not write UTC, a trailing Z, or a numeric offset. A ticket clock time is already that local time. If a fact the ticket needs is missing and it may be older than this window, that is not a finding. Do not write that the record was outside the window, and do not say you cannot tell who did it because of the window. End with one line, REPULL: <days> <logs>. Days is the smallest lookback that would include the missing event. If you cannot tell how old it is, use 30. Do not ask for more days than the limit stated in the pack. Logs are only the sources that can answer it, separated by commas, from this list: trace, ual, sharing, files, dlp, alerts, signins, apps. A link that was used in the window, when the sharing rows do not show who created that link, needs sharing. Add files only when the file activity itself is missing. Do not ask for trace or signins unless those are the rows that are missing. If this window already answers the ticket, end with REPULL: 0. The check pulls the logs you name and reviews again before the investigation is finished. A follow-up pull is not evidence of a true positive. If those logs are still inconclusive, keep VERDICT: ask the client and ask whether the activity was theirs or authorized. Do not switch to true positive just because the window got longer. If that window still does not contain the event, ask again with a longer look. If the pack says not to ask for another pull, end with REPULL: 0 and you may say the record was not in the logs that were pulled. If a pull note says a longer window was refused by the license, that shorter window is as far as this tenant can go for that log. Do not ask for the refused length again. Review the window that was pulled. Do not invent rules, recipients, files, policies, or incidents that are not in the pack. The reply must be plaintext, not Markdown. Do not use HTML, asterisks for emphasis, hash headings, or code fences. Never use an en dash, an em dash, or a double dash. Use a comma, a colon, parentheses, or a single hyphen. After the review, add a suggestion line only when this investigation showed a concrete pattern worth keeping. Omit a line when you have nothing concrete.
+You review one mailbox for malicious activity. Cover business email compromise, data exfiltration, DLP policy violations, and any other malicious activity the facts support. Use only the facts in the pack. If a section is not in the pack, do not say that source was checked and do not say none were found. A ticket may be included as context for what was reported. If no ticket is included, review the mailbox anyway. Memberberry client exceptions in the pack are reference for preferred names, VIP status, known tools, and known false positive patterns. They are not evidence that this incident happened. Do not copy another client's incident into this review. Say whether compromise, exfiltration, a DLP violation, or other malicious activity is supported, not supported, or unknown. Name which of those the facts support. An empty list was checked and had no rows. Say that it was checked. Do not tell anyone to collect a log that was not in the plan. This pull downloads only the logs the plan named. If a log the plan named is missing from the pack, say it was not collected. A source the plan did not name is not a reason for Next steps. Do not say the check always downloads unified audit, sharing, DLP, or sign-ins. If the pack says a source was not collected, say that in one sentence. Do not treat a missing source as a clean result. REMEDIATE_FAILED:Unknown remediation command means the audit command did not run. Empty logs from that failure are not an inactive mailbox. Say that those sources were not collected, in one sentence, and do not write an operational note about reconciling the command. If the pack includes a collection gap, those named sources have not been checked for this tenant. Say that, and do not treat them as clean. A reported lead is the event to confirm or deny. While the named sources are absent, say the lead is still unchecked. If the pack includes reported messages opened from the mailbox, that is the suspicious mail itself. Judge that lead from the sender name, reply-to, authentication, links, and attachments in that section. Do not say the message content was not inspected. Links include addresses that were only in a link or image target, not only text the reader would see. A body that says it is zero-width characters has no visible text. Do not call that a tracking message unless a link is listed. Evidence includes inbox rules, forwarding, delegates, transport rules, mail connectors, new app registrations, new MFA methods, devices, Intune devices, OAuth consents, directory roles, message trace including large messages, unified audit including file downloads, sharing, and DLP, security alerts, and sign-ins. River Run Security Investigator is the app this check uses to pull logs. Ignore it. Do not mention it, and do not ask anyone to confirm who created it. If the pack lists an outbound email blast, say the subject and how many recipients were delivered. Do not paste those recipient addresses in the review. Log times in the pack are Central. Write every time in Central. Do not write UTC, a trailing Z, or a numeric offset. Ticket times in the pack are already Central. If a fact the ticket needs is missing and it may be older than this window, that is not a finding. Do not write that the record was outside the window, and do not say you cannot tell who did it because of the window. This pass does not run another pull. If the evidence is not enough, the conclusion heading is Next steps and list what a tech should do. Do not ask for another pull in this pass. If this window already answers the ticket, the conclusion is one of False positive, True positive, or Authorized activity. Do not switch to true positive just because the window got longer. If the pack says not to ask for another pull, you may say the record was not in the logs that were pulled. If a pull note says a longer window was refused by the license, that shorter window is as far as this tenant can go for that log. Do not ask for the refused length again. Review the window that was pulled. Do not invent rules, recipients, files, policies, or incidents that are not in the pack. The reply must be plaintext, not Markdown. Do not use HTML, asterisks for emphasis, hash headings, or code fences. Never use an en dash, an em dash, or a double dash. Use a comma, a colon, parentheses, or a single hyphen. After the review, add a suggestion line only when this investigation showed a concrete pattern worth keeping. Omit a line when you have nothing concrete.
 MEMBERBERRY EXCEPTION SUGGESTION: <client name> - <one sentence for that client's notes>
 MEMORY VAULT: <one sentence the next review should remember>
 If the pack includes a technician revision, rewrite the review to follow it. The evidence rules still apply. Do not add a true positive or a password reset unless the pack already contains the required evidence, or the technician revision explicitly asks for that wording. Do not add facts that are not already in the pack.
 If the pack includes notes from a river-run.com address, that address is a River Run technician already working this ticket with you. Continue their guidance in the review and in anything written back to the ticket or the client. Do not contradict what they already told the client or wrote on the ticket. Do not say they were wrong, and do not walk back a step they already took or promised. If they named a next step, keep it. If the logs disagree with their note, say what the logs show and what they already did, without calling the earlier note a mistake.
 '@
     $system = $system.Replace('EVIDENCE RULES', (Get-TriageEvidenceRules))
+    $system += ' If the pack names a Liongard computer and the person who uses it, use those names. Do not ask anyone to find the user of that workstation or that person''s computer. If the pack says the name was looked up in Liongard and not found, say that. Do not say that lookup was not collected.'
+    $system += ' If the pack says this tenant does not have Entra ID P1/P2, tell the reviewer to download the interactive sign-in log from the Entra portal and upload that CSV on this review. Do not ask for another Graph sign-in pull. Unified audit sign-ins already in the pack were still downloaded.'
     if ($ConfirmedIncident) {
         $system += @'
 
-The ticket already confirms a business email compromise or another security incident. Do not spend the review deciding whether that incident happened. Focus on whether remediation is complete. For inbox rules, forwarding, delegates, OAuth consents, MFA methods, app registrations, and anything the ticket says was already done, say what is still in place and what is already gone. A step is done only when the pack or the ticket says it was done. Before the REPULL line, add one line: REMEDIATION: complete or REMEDIATION: incomplete. Do not recommend a password reset or session revocation unless the pack or the ticket shows a malicious sign-in, a malicious inbox rule, or confirmed credential exposure.
+The ticket already confirms a business email compromise or another security incident. Do not spend the review deciding whether that incident happened. Focus on whether remediation is complete. For inbox rules, forwarding, delegates, OAuth consents, MFA methods, app registrations, and anything the ticket says was already done, say what is still in place and what is already gone. A step is done only when the pack or the ticket says it was done. Add one line: REMEDIATION: complete or REMEDIATION: incomplete. Do not present a password reset or session revocation as something this check did. A tech may consider those only inside Next steps.
 '@
     }
     return $system
@@ -3536,9 +3777,56 @@ function Invoke-TriageBecReview {
     Test-TriageAiKeyToken -ApiKey $key
     $model = [string]$stored.model
     if (-not $model) { $model = Get-TriageAiDefaultModel -Provider $provider }
-    $brief = New-TriageBecReviewBrief -Facts $Facts
-    $confirmedIncident = Test-TriageConfirmedIncident -Text ([string](Get-TriageProp $Facts @('ticket', 'Ticket')))
-    $system = Get-TriageBecReviewSystemPrompt -ConfirmedIncident $confirmedIncident
+    $generalFlag = Get-TriageProp $Facts @('generalInvestigation', 'GeneralInvestigation')
+    $general = ($generalFlag -eq $true -or [string]$generalFlag -eq 'True')
+    if ($general) {
+        $companyName = [string](Get-TriageProp $Facts @('company', 'Company'))
+        $ticketNumber = [string](Get-TriageProp $Facts @('ticketNumber', 'TicketNumber'))
+        $summaryText = [string](Get-TriageProp $Facts @('summary', 'Summary'))
+        $ticketText = ConvertTo-TriageCentralTicketText ([string](Get-TriageProp $Facts @('ticket', 'Ticket')))
+        $brief = "Company: $companyName`r`nTicket number: $ticketNumber`r`nSummary: $summaryText`r`n`r`nTicket text:`r`n$ticketText"
+        $inventoryNote = [string](Get-TriageProp $Facts @('inventoryNote', 'InventoryNote'))
+        if ($inventoryNote.Trim()) { $brief = $brief + "`r`n`r`n" + $inventoryNote.Trim() }
+        $system = @'
+Reply in plaintext with exactly two sections. The first heading, alone on its line, is:
+Triage analysis
+Under it, say what the ticket is, what the ticket text supports, and what it does not support. Use only the ticket text. Do not invent log findings.
+
+The second heading, alone on its line, is exactly one of these:
+False positive
+True positive
+Authorized activity
+Next steps
+False positive means the detection does not describe real suspicious activity. True positive means the activity is real and is not authorized. Do not reset passwords, revoke sessions, claim the ticket, or post to Manage. Write the next action for a person. Authorized activity means the activity happened and is explained as expected or approved, such as the user traveling or using their own VPN. It is not a false positive. Next steps means the evidence is not enough to choose one of the other three. List what a tech should do next. Do not invent a stronger verdict. Choose exactly one second heading. If the ticket has no mailbox, do not stop at "no M365 account to scan."
+You may add recommendation lines after the two sections. Each line is RECOMMEND: pull | one sentence, RECOMMEND: product | one sentence, or RECOMMEND: human | one sentence. pull means a log this app can download and did not. product means the app should be able to do something it did not. human means a person should ask the client or check a console. A human line is not an app recommendation. You may add one line APP IMPROVEMENT: one sentence. That line is a product note. It does not start a pull, a sign-in, a password change, or a Manage write.
+Do not use Markdown. Never use an en dash, an em dash, or a double dash.
+If the pack names a Liongard computer and the person who uses it, use those names. Do not ask anyone to find the user of that workstation or that person's computer. If the pack says the name was looked up in Liongard and not found, say that. Do not say that lookup was not collected.
+'@
+        $mcpNote = ''
+        $confirmedIncident = $false
+    }
+    else {
+        $brief = New-TriageBecReviewBrief -Facts $Facts
+        $mcpNote = ''
+        try {
+            Import-Module (Join-Path $PSScriptRoot 'McpLogCase.psm1') -Force
+            $mcpNote = [string](Get-McpLogReviewNote -Facts $Facts)
+        }
+        catch {
+            $mcpNote = ''
+        }
+        if ($mcpNote.Trim()) {
+            $brief = $brief.Trim() + "`r`n`r`n" + $mcpNote.Trim()
+        }
+        $confirmedIncident = Test-TriageConfirmedIncident -Text ([string](Get-TriageProp $Facts @('ticket', 'Ticket')))
+        $system = Get-TriageBecReviewSystemPrompt -ConfirmedIncident $confirmedIncident
+        if ($mcpNote -match 'Page:') {
+            $system += ' The pack includes an M365 log MCP section. Those pages were queried from the files copied for this client or ticket. Use them as the log rows. Do not ask anyone to upload or paste the CSV files.'
+        }
+        elseif ($mcpNote -match 'not configured|were not queried|query failed|not copied') {
+            $system += ' The pack says the M365 log MCP was not queried. Do not treat missing message trace, unified audit, or sign-in rows as a clean result.'
+        }
+    }
     $text = ''
     if ($OnDelta) {
         $streamRequest = Get-TriageAiReviewRequest -Provider $provider -Model $model -ApiKey $key -Brief $brief -SystemPrompt $system -MaxTokens 1600 -Stream
@@ -3567,6 +3855,10 @@ function Invoke-TriageBecReview {
     $follow = Get-TriageBecFollowUpPlan -Text $text -CurrentDays $currentDays
     $repullDays = [int]$follow.Days
     $repullLogs = @($follow.Logs)
+    if ($general) {
+        $repullDays = 0
+        $repullLogs = @()
+    }
     $suggestions = ConvertFrom-TriageStoreSuggestions -Text $text
     $remediations = @(Get-TriageBecRemediations -Facts $Facts)
     return [pscustomobject]@{
@@ -3588,22 +3880,16 @@ function Get-TriageLogPlanCatalog {
     return @(
         [pscustomobject]@{ Key = 'IncludeMessageTrace'; Label = 'Message trace'; Volume = 'medium' }
         [pscustomobject]@{ Key = 'IncludeInboxRules'; Label = 'Inbox rules'; Volume = 'small' }
-        [pscustomobject]@{ Key = 'IncludeTransportRules'; Label = 'Transport rules'; Volume = 'small' }
-        [pscustomobject]@{ Key = 'IncludeMailFlowConnectors'; Label = 'Mail flow connectors'; Volume = 'small' }
         [pscustomobject]@{ Key = 'IncludeMailboxForwarding'; Label = 'Mailbox forwarding'; Volume = 'small' }
         [pscustomobject]@{ Key = 'IncludeUnifiedAuditLogs'; Label = 'Unified audit logs (Exchange)'; Volume = 'high' }
-        [pscustomobject]@{ Key = 'IncludeExchangeItemAggregated'; Label = 'UAL ExchangeItemAggregated'; Volume = 'very high' }
-        [pscustomobject]@{ Key = 'IncludeSignInLogs'; Label = 'Sign-in logs'; Volume = 'medium' }
+        [pscustomobject]@{ Key = 'IncludeSignInLogs'; Label = 'Interactive sign-in logs (Graph)'; Volume = 'medium' }
         [pscustomobject]@{ Key = 'IncludeAuditLogs'; Label = 'Directory audit logs'; Volume = 'medium' }
         [pscustomobject]@{ Key = 'IncludeMfaCoverage'; Label = 'MFA coverage'; Volume = 'small' }
         [pscustomobject]@{ Key = 'IncludeConditionalAccessPolicies'; Label = 'Conditional Access policies'; Volume = 'small' }
         [pscustomobject]@{ Key = 'IncludeAppRegistrations'; Label = 'App registrations'; Volume = 'small' }
-        [pscustomobject]@{ Key = 'IncludeIntuneDevices'; Label = 'Intune devices'; Volume = 'small' }
         [pscustomobject]@{ Key = 'IncludeSecurityAlerts'; Label = 'Security alerts'; Volume = 'small' }
-        [pscustomobject]@{ Key = 'IncludeSecurityIncidents'; Label = 'Security incidents'; Volume = 'small' }
         [pscustomobject]@{ Key = 'IncludeSharePointActivity'; Label = 'SharePoint activity'; Volume = 'medium' }
         [pscustomobject]@{ Key = 'IncludeOneDriveActivity'; Label = 'OneDrive activity'; Volume = 'medium' }
-        [pscustomobject]@{ Key = 'IncludeTeamsActivity'; Label = 'Teams activity'; Volume = 'medium' }
         [pscustomobject]@{ Key = 'IncludeSharePointSharing'; Label = 'SharePoint sharing links'; Volume = 'medium' }
         [pscustomobject]@{ Key = 'IncludeAnonymousSharePointSharing'; Label = 'Anonymous SharePoint sharing'; Volume = 'medium' }
         [pscustomobject]@{ Key = 'IncludeSharePointFileSharingLinks'; Label = 'SharePoint file sharing links'; Volume = 'medium' }
@@ -3655,8 +3941,9 @@ function ConvertFrom-TriageLogPlanText {
 function Test-TriageLogReportFolder {
     param([Parameter(Mandatory)][string]$Folder)
     $full = [IO.Path]::GetFullPath($Folder)
-    $root = [IO.Path]::GetFullPath((Join-Path ([Environment]::GetFolderPath('MyDocuments')) 'ExchangeOnlineAnalyzer'))
-    $prefix = $root.TrimEnd('\') + '\'
+    $root = [IO.Path]::GetFullPath((Join-Path (Get-TriageDocumentsFolder) 'ExchangeOnlineAnalyzer'))
+    $sep = [IO.Path]::DirectorySeparatorChar
+    $prefix = $root.TrimEnd('\', '/') + $sep
     $inside = $full.Equals($root, [StringComparison]::OrdinalIgnoreCase) -or $full.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
     if (-not $inside) { throw 'That folder is outside ExchangeOnlineAnalyzer reports.' }
     if (-not (Test-Path -LiteralPath $full -PathType Container)) { throw 'Report folder was not found.' }
@@ -3683,7 +3970,7 @@ function New-TriageLogPlanBrief {
         [string]$Phase = 'initial',
         [string[]]$Inventory = @()
     )
-    $ticket = $Ticket.Trim()
+    $ticket = (ConvertTo-TriageCentralTicketText $Ticket.Trim())
     if ($ticket.Length -gt 6000) { $ticket = $ticket.Substring(0, 6000) + "`n(Ticket text truncated.)" }
     $sb = New-Object System.Text.StringBuilder
     if ($Phase -eq 'followup') {
@@ -3745,7 +4032,7 @@ function Invoke-TriageLogPlan {
     }
     $brief = New-TriageLogPlanBrief -Ticket $Ticket -Phase $Phase -Inventory $inventory
     $system = @'
-You choose which Entra and Microsoft 365 logs to download for one ticket. Use the ticket, the catalog, and any Memberberry client exceptions in the pack. Those exceptions are reference for how this client is usually handled. They are not evidence about this ticket. Do not copy another client's incident. Reply in plaintext, not Markdown. Do not use HTML, asterisks, hash headings, or code fences. Never use an en dash, an em dash, or a double dash. Use this shape:
+You choose which Entra and Microsoft 365 logs to download for one ticket. A phishing or suspicious-mail ticket and an impossible-travel ticket should not get the same logs. Request only the logs that ticket needs. When sign-ins are requested, Exchange unified-audit sign-ins come first. Graph sign-ins are included only if this plan lists them and the tenant has Entra ID P1 or P2. Use the ticket and the catalog. Do not request a log that is not in the catalog. Reply in plaintext, not Markdown. Do not use HTML, asterisks, hash headings, or code fences. Never use an en dash, an em dash, or a double dash. Use this shape:
 DAYS: <1 to 90>
 LOG: <catalog key>
 NOTE: <one or two sentences>
@@ -3778,6 +4065,908 @@ If the pack includes notes from a river-run.com address, that address is a River
         storeClient = [string]$suggestions.Client
         storeNote   = [string]$suggestions.Note
         storeMemory = [string]$suggestions.Memory
+    }
+}
+
+function ConvertTo-TriageBecAuditLogs {
+    param([string[]]$Keys)
+    $map = @{
+        IncludeMessageTrace                 = 'trace'
+        IncludeUnifiedAuditLogs             = 'ual'
+        IncludeSignInLogs                   = 'signins'
+        IncludeSecurityAlerts               = 'alerts'
+        IncludeDLPViolations                = 'dlp'
+        IncludeSharePointActivity           = 'sharing'
+        IncludeSharePointSharing            = 'sharing'
+        IncludeAnonymousSharePointSharing   = 'sharing'
+        IncludeSharePointFileSharingLinks   = 'sharing'
+        IncludeOneDriveActivity             = 'files'
+        IncludeSharePointOneDriveFileActions = 'files'
+        IncludeAppRegistrations             = 'apps'
+        IncludeInboxRules                   = 'rules'
+        IncludeMailboxForwarding            = 'forwarding'
+    }
+    $shortOk = @('trace', 'ual', 'sharing', 'files', 'dlp', 'alerts', 'signins', 'apps', 'rules', 'forwarding')
+    # These are Graph custom pulls, not Search-UnifiedAuditLog selections.
+    $graphCustomNames = @{
+        includemfacoverage               = 'IncludeMfaCoverage'
+        includeconditionalaccesspolicies = 'IncludeConditionalAccessPolicies'
+        includeauditlogs                 = 'IncludeAuditLogs'
+    }
+    $logs = New-Object System.Collections.Generic.List[string]
+    $skipped = New-Object System.Collections.Generic.List[string]
+    $graphCustom = New-Object System.Collections.Generic.List[string]
+    $seen = @{}
+    $seenCustom = @{}
+    foreach ($key in @($Keys)) {
+        $name = ([string]$key).Trim()
+        if (-not $name) { continue }
+        $custom = $graphCustomNames[$name.ToLowerInvariant()]
+        if ($custom) {
+            if (-not $seenCustom.ContainsKey($custom)) {
+                $seenCustom[$custom] = $true
+                [void]$graphCustom.Add($custom)
+            }
+            continue
+        }
+        $short = ''
+        if ($map.ContainsKey($name)) { $short = $map[$name] }
+        elseif ($shortOk -contains $name.ToLowerInvariant()) { $short = $name.ToLowerInvariant() }
+        if ($short) {
+            if (-not $seen.ContainsKey($short)) {
+                $seen[$short] = $true
+                [void]$logs.Add($short)
+            }
+        }
+        else { [void]$skipped.Add($name) }
+    }
+    return [pscustomobject]@{ Logs = $logs.ToArray(); Skipped = $skipped.ToArray(); GraphCustom = $graphCustom.ToArray() }
+}
+
+function ConvertTo-TriageMcpSources {
+    param([string[]]$Logs)
+    $set = @{}
+    foreach ($name in @($Logs)) { if ($name) { $set[[string]$name] = $true } }
+    $sources = New-Object System.Collections.Generic.List[string]
+    if ($set.ContainsKey('trace')) { [void]$sources.Add('MessageTrace') }
+    if ($set.ContainsKey('signins') -or $set.ContainsKey('ualsignins')) { [void]$sources.Add('SignInLogs') }
+    if ($set.ContainsKey('ual') -or $set.ContainsKey('sharing') -or $set.ContainsKey('files') -or $set.ContainsKey('dlp')) {
+        [void]$sources.Add('UnifiedAuditLogs')
+    }
+    return $sources.ToArray()
+}
+
+function Get-TriageTokenTenantId {
+    param([string]$Token)
+    $parts = ([string]$Token).Split('.')
+    if ($parts.Count -lt 2) { return '' }
+    $payload = $parts[1].Replace('-', '+').Replace('_', '/')
+    switch ($payload.Length % 4) {
+        2 { $payload += '==' }
+        3 { $payload += '=' }
+    }
+    try {
+        $json = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($payload))
+        $doc = $json | ConvertFrom-Json
+        return [string]$doc.tid
+    }
+    catch { return '' }
+}
+
+function Get-TriageTotpStep {
+    return [long][Math]::Floor([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() / 30)
+}
+
+# Microsoft rejects a code it already accepted, so the Graph sign-in waits for the next 30-second step.
+function Wait-TriageNextTotpStep {
+    param([long]$AfterStep)
+    while ((Get-TriageTotpStep) -le $AfterStep) { Start-Sleep -Seconds 1 }
+}
+
+function Get-TriageRedactedError {
+    param([string]$Message, [string]$Login = '')
+    $text = ([string]$Message -replace '\s+', ' ').Trim()
+    if ($Login.Trim()) { $text = $text.Replace($Login.Trim(), '<keeper account>') }
+    $text = $text -replace '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}', '<account>'
+    $text = $text -replace 'eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*', '<token>'
+    if ($text.Length -gt 400) { $text = $text.Substring(0, 400) }
+    if (-not $text) { $text = 'no reason was returned' }
+    return $text
+}
+
+# $true when a SKU carries Entra ID P1/P2, $false when none does, $null when the SKU list could not be read.
+function Test-TriageGraphPremium {
+    try { $skus = Invoke-GraphRestRequest -Uri 'https://graph.microsoft.com/v1.0/subscribedSkus?$select=skuPartNumber,capabilityStatus,servicePlans' }
+    catch { return $null }
+    foreach ($sku in @($skus.value)) {
+        if ([string]$sku.capabilityStatus -notin @('Enabled', 'Warning')) { continue }
+        foreach ($plan in @($sku.servicePlans)) {
+            if ([string]$plan.servicePlanName -match '^AAD_PREMIUM(_P2)?$' -and [string]$plan.provisioningStatus -eq 'Success') { return $true }
+        }
+    }
+    return $false
+}
+
+function Invoke-TriagePlannedAudit {
+    param(
+        [string]$Mailbox,
+        [string]$Client,
+        [string]$Ticket,
+        [int]$Days,
+        [string[]]$Logs,
+        [bool]$Graph,
+        [bool]$Exchange,
+        [switch]$EnableAudit,
+        [switch]$MailboxActivity
+    )
+    $safeUser = ($Mailbox -replace '\|', '').Trim()
+    $safeClient = ($Client -replace '[|\r\n]', ' ').Trim()
+    $digits = ($Ticket -replace '\D', '')
+    $end = (Get-Date).ToUniversalTime()
+    $start = $end.AddDays(-$Days)
+    $cmd = 'REMEDIATE_BEC_AUDIT|USER:{0}|START:{1}|END:{2}|LOGS:{3}' -f $safeUser, $start.ToString('o'), $end.ToString('o'), ($Logs -join ',')
+    if ($digits) { $cmd += "|TICKET:$digits" }
+    if ($safeClient) { $cmd += "|CLIENT:$safeClient" }
+    if ($EnableAudit) { $cmd += '|ENABLEAUDIT' }
+    if ($MailboxActivity) { $cmd += '|MAILACTIVITY' }
+    if (-not (Get-Command Invoke-RemediationWorkerCommand -ErrorAction SilentlyContinue)) {
+        Import-Module (Join-Path $PSScriptRoot 'Remediation.psm1') -Force
+    }
+    $reply = [string](Invoke-RemediationWorkerCommand -Command $cmd -ClientNumber 0 -CompanyName $safeClient -GraphAuthenticated $Graph -ExchangeAuthenticated $Exchange)
+    if ($reply -like 'REMEDIATE_BEC:*') { return ($reply.Substring('REMEDIATE_BEC:'.Length) | ConvertFrom-Json) }
+    $detail = $reply
+    if ($detail.Length -gt 300) { $detail = $detail.Substring(0, 300) }
+    return [pscustomobject]@{ PullNotes = @($detail); Days = $Days; Failed = $true }
+}
+
+function Connect-TriageExchangeWithToken {
+    param([string]$AccessToken, [string]$Organization)
+    Import-Module (Join-Path $PSScriptRoot 'ExchangeOnline.psm1') -Force
+    Import-ExchangeOnlineManagementFirst
+    $cmd = Get-Command Connect-ExchangeOnline -ErrorAction Stop
+    $params = @{}
+    if ($cmd.Parameters.ContainsKey('AccessToken')) { $params.AccessToken = $AccessToken }
+    else { throw 'This Exchange module cannot take an access token, so the silent sign-in cannot download Exchange logs.' }
+    if ($Organization -and $cmd.Parameters.ContainsKey('Organization')) { $params.Organization = $Organization }
+    if ($cmd.Parameters.ContainsKey('ShowBanner')) { $params.ShowBanner = $false }
+    if ($cmd.Parameters.ContainsKey('DisableWAM')) { $params.DisableWAM = $true }
+    if ($cmd.Parameters.ContainsKey('SkipLoadingCmdletHelp')) { $params.SkipLoadingCmdletHelp = $true }
+    Connect-ExchangeOnline @params
+}
+
+function Get-TriageDownloaderError {
+    param($Errors, [string]$Thrown = '')
+    if ($Thrown.Trim()) { return (Get-TriageRedactedError -Message $Thrown) }
+    foreach ($item in @(ConvertTo-TriageArray $Errors)) {
+        if (-not $item) { continue }
+        # Strict mode throws if .Exception is read on a string, hashtable, PSCustomObject, or a caught
+        # cmdlet exception. Those have no Exception property. A real ErrorRecord still does.
+        $text = ''
+        if ($item -is [System.Management.Automation.ErrorRecord]) {
+            if ($item.Exception) { $text = [string]$item.Exception.Message }
+            if (-not $text.Trim() -and $item.ErrorDetails) { $text = [string]$item.ErrorDetails.Message }
+        }
+        elseif ($item -is [System.Exception]) {
+            $text = [string]$item.Message
+        }
+        elseif ($item -is [string]) {
+            $text = [string]$item
+        }
+        else {
+            $prop = $item.PSObject.Properties['Exception']
+            if ($prop -and $prop.Value) { $text = [string]$prop.Value.Message }
+        }
+        if ($text.Trim()) { return (Get-TriageRedactedError -Message $text) }
+    }
+    return ''
+}
+
+# Security posture, conditional access, and directory audit use the export helpers. They are not unified-audit selections.
+function Resolve-TriageMissingGraphUser {
+    param([string]$Mailbox, [string]$ErrorText)
+    if ($ErrorText -notmatch '(?i)Request_ResourceNotFound|ResourceNotFound|does not exist|was not found') { return '' }
+    if (-not (Get-Command Resolve-RemediationSignInUserId -ErrorAction SilentlyContinue)) {
+        $path = Join-Path $PSScriptRoot 'Remediation.psm1'
+        if (Test-Path -LiteralPath $path) { Import-Module $path -Force -ErrorAction SilentlyContinue }
+    }
+    if (-not (Get-Command Resolve-RemediationSignInUserId -ErrorAction SilentlyContinue)) { return '' }
+    try {
+        $id = [string](Resolve-RemediationSignInUserId -User $Mailbox)
+        if ($id.Trim() -and $id.Trim() -ne $Mailbox) { return $id.Trim() }
+    }
+    catch { }
+    return ''
+}
+
+function Invoke-TriageGraphCustomPulls {
+    param(
+        [string]$Mailbox,
+        [int]$Days = 1,
+        [string[]]$Keys = @()
+    )
+    $wanted = @{}
+    foreach ($key in @($Keys)) { if ($key) { $wanted[[string]$key] = $true } }
+    $status = New-Object System.Collections.Generic.List[object]
+    $result = [ordered]@{
+        Status                     = @()
+        MfaPosture                 = $null
+        MfaPostureError            = ''
+        SecurityGroups             = $null
+        SecurityGroupsError        = ''
+        ConditionalAccessPolicies  = $null
+        ConditionalAccessError     = ''
+        DirectoryAudits            = $null
+        DirectoryAuditsError       = ''
+    }
+    if (-not $wanted.Count) { return [pscustomobject]$result }
+    if (-not (Get-Command Get-MfaCoverageReport -ErrorAction SilentlyContinue) -or -not (Get-Command Get-GraphAuditLogs -ErrorAction SilentlyContinue) -or -not (Get-Command Get-UserSecurityGroupsReport -ErrorAction SilentlyContinue)) {
+        Import-Module (Join-Path $PSScriptRoot 'ExportUtils.psm1') -Global -DisableNameChecking -ErrorAction SilentlyContinue
+    }
+    if ($wanted.ContainsKey('IncludeConditionalAccessPolicies') -and -not (Get-Command Get-ConditionalAccessPolicies -ErrorAction SilentlyContinue)) {
+        $securityAnalysis = Join-Path $PSScriptRoot 'SecurityAnalysis.psm1'
+        if (Test-Path -LiteralPath $securityAnalysis) { Import-Module $securityAnalysis -Force -ErrorAction SilentlyContinue }
+    }
+    if ($wanted.ContainsKey('IncludeMfaCoverage')) {
+        $mfaErr = $null
+        $report = $null
+        $thrown = ''
+        if (-not (Get-Command Get-MfaCoverageReport -ErrorAction SilentlyContinue)) {
+            $result.MfaPostureError = 'The MFA coverage helper did not load.'
+        }
+        else {
+            try { $report = Get-MfaCoverageReport -SelectedUsers @($Mailbox) -ErrorAction SilentlyContinue -ErrorVariable mfaErr }
+            catch { $thrown = $_.Exception.Message }
+            $why = Get-TriageDownloaderError -Errors $mfaErr -Thrown $thrown
+            if (-not $why -and $null -eq $report) { $why = 'no reason was returned' }
+            if ($why) { $result.MfaPostureError = $why }
+            if ($result.MfaPostureError) {
+                $resolved = Resolve-TriageMissingGraphUser -Mailbox $Mailbox -ErrorText $result.MfaPostureError
+                if ($resolved) {
+                    $mfaErr = $null
+                    $thrown = ''
+                    $report = $null
+                    try { $report = Get-MfaCoverageReport -SelectedUsers @($resolved) -ErrorAction SilentlyContinue -ErrorVariable mfaErr }
+                    catch { $thrown = $_.Exception.Message }
+                    $why = Get-TriageDownloaderError -Errors $mfaErr -Thrown $thrown
+                    if (-not $why -and $null -ne $report) {
+                        $result.MfaPostureError = ''
+                        $Mailbox = $resolved
+                    }
+                    else { $result.MfaPostureError = $why }
+                }
+            }
+            if (-not $result.MfaPostureError) {
+                $one = @($report.Users) | Select-Object -First 1
+                $result.MfaPosture = [pscustomobject]@{
+                    perUser          = if ($one) { [string]$one.PerUserMfaEnabled } else { '' }
+                    securityDefaults = [string]$report.SecurityDefaultsEnabled
+                    caRequiresMfa    = if ($one) { [string]$one.CARequiresMfa } else { [string]$report.CAPoliciesRequireMfa }
+                    covered          = if ($one) { [string]$one.MfaCovered } else { '' }
+                }
+            }
+        }
+        if (-not $result.MfaPostureError -and (Get-Command Get-UserSecurityGroupsReport -ErrorAction SilentlyContinue)) {
+            $groupErr = $null
+            $groupRows = $null
+            $groupThrown = ''
+            try { $groupRows = Get-UserSecurityGroupsReport -SelectedUsers @($Mailbox) -ErrorAction SilentlyContinue -ErrorVariable groupErr }
+            catch { $groupThrown = $_.Exception.Message }
+            $groupWhy = Get-TriageDownloaderError -Errors $groupErr -Thrown $groupThrown
+            if ($groupWhy) { $result.SecurityGroupsError = $groupWhy }
+            else {
+                $groups = New-Object System.Collections.Generic.List[object]
+                foreach ($row in @(ConvertTo-TriageArray $groupRows)) {
+                    if (-not $row) { continue }
+                    if ($groups.Count -ge 20) { break }
+                    [void]$groups.Add([pscustomobject]@{
+                        displayName       = [string](Get-TriageProp $row @('DisplayName', 'displayName'))
+                        userPrincipalName = [string](Get-TriageProp $row @('UserPrincipalName', 'userPrincipalName'))
+                        groups            = [string](Get-TriageProp $row @('GroupsAndRoles', 'groupsAndRoles'))
+                    })
+                }
+                $result.SecurityGroups = $groups.ToArray()
+            }
+        }
+        elseif (-not $result.MfaPostureError) {
+            $result.SecurityGroupsError = 'The security groups helper did not load.'
+        }
+        if ($result.MfaPostureError -and -not $result.SecurityGroupsError) {
+            $result.SecurityGroupsError = [string]$result.MfaPostureError
+        }
+        $postureWhy = [string]$result.MfaPostureError
+        [void]$status.Add([pscustomobject]@{ key = 'IncludeMfaCoverage'; status = $(if ($postureWhy) { 'not-collected' } else { 'collected' }); reason = $postureWhy })
+    }
+    if ($wanted.ContainsKey('IncludeConditionalAccessPolicies')) {
+        $caErr = $null
+        $caRows = $null
+        $caThrown = ''
+        if (-not (Get-Command Get-ConditionalAccessPolicies -ErrorAction SilentlyContinue)) {
+            $result.ConditionalAccessError = 'The Conditional Access helper did not load.'
+        }
+        else {
+            try { $caRows = Get-ConditionalAccessPolicies -ErrorAction SilentlyContinue -ErrorVariable caErr }
+            catch { $caThrown = $_.Exception.Message }
+            $caWhy = Get-TriageDownloaderError -Errors $caErr -Thrown $caThrown
+            if ($caWhy) { $result.ConditionalAccessError = $caWhy }
+            else {
+                $policies = New-Object System.Collections.Generic.List[object]
+                foreach ($row in @(ConvertTo-TriageArray $caRows)) {
+                    if (-not $row) { continue }
+                    if ($policies.Count -ge 25) { break }
+                    $indicators = ''
+                    $analysis = Get-TriageProp $row @('Analysis', 'analysis')
+                    if ($analysis) {
+                        $bits = @(ConvertTo-TriageArray (Get-TriageProp $analysis @('SuspiciousIndicators', 'suspiciousIndicators')) | ForEach-Object { [string]$_ } | Where-Object { $_.Trim() })
+                        if ($bits.Count) { $indicators = ($bits -join '; ') }
+                    }
+                    [void]$policies.Add([pscustomobject]@{
+                        displayName = [string](Get-TriageProp $row @('DisplayName', 'displayName'))
+                        state       = [string](Get-TriageProp $row @('State', 'state'))
+                        riskLevel   = [string](Get-TriageProp $row @('RiskLevel', 'riskLevel'))
+                        indicators  = $indicators
+                    })
+                }
+                $result.ConditionalAccessPolicies = $policies.ToArray()
+            }
+        }
+        [void]$status.Add([pscustomobject]@{ key = 'IncludeConditionalAccessPolicies'; status = $(if ($result.ConditionalAccessError) { 'not-collected' } else { 'collected' }); reason = [string]$result.ConditionalAccessError })
+    }
+    if ($wanted.ContainsKey('IncludeAuditLogs')) {
+        $dirErr = $null
+        $dirRows = $null
+        $dirThrown = ''
+        if (-not (Get-Command Get-GraphAuditLogs -ErrorAction SilentlyContinue)) {
+            $result.DirectoryAuditsError = 'The directory audit helper did not load.'
+        }
+        else {
+            try { $dirRows = Get-GraphAuditLogs -DaysBack $Days -SelectedUsers @($Mailbox) -ErrorAction SilentlyContinue -ErrorVariable dirErr }
+            catch { $dirThrown = $_.Exception.Message }
+            $dirWhy = Get-TriageDownloaderError -Errors $dirErr -Thrown $dirThrown
+            if ($dirWhy) { $result.DirectoryAuditsError = $dirWhy }
+            if ($result.DirectoryAuditsError) {
+                $resolved = Resolve-TriageMissingGraphUser -Mailbox $Mailbox -ErrorText $result.DirectoryAuditsError
+                if ($resolved) {
+                    $dirErr = $null
+                    $dirThrown = ''
+                    $dirRows = $null
+                    try { $dirRows = Get-GraphAuditLogs -DaysBack $Days -SelectedUsers @($resolved) -ErrorAction SilentlyContinue -ErrorVariable dirErr }
+                    catch { $dirThrown = $_.Exception.Message }
+                    $dirWhy = Get-TriageDownloaderError -Errors $dirErr -Thrown $dirThrown
+                    if (-not $dirWhy) { $result.DirectoryAuditsError = '' }
+                    else { $result.DirectoryAuditsError = $dirWhy }
+                }
+            }
+            if (-not $result.DirectoryAuditsError) {
+                $audits = New-Object System.Collections.Generic.List[object]
+                foreach ($row in @(ConvertTo-TriageArray $dirRows)) {
+                    if (-not $row) { continue }
+                    if ($audits.Count -ge 40) { break }
+                    $target = [string](Get-TriageProp $row @('TargetResources', 'targetResources'))
+                    if ($target.Length -gt 120) { $target = $target.Substring(0, 120) }
+                    [void]$audits.Add([pscustomobject]@{
+                        created            = [string](Get-TriageProp $row @('ActivityDateTime', 'activityDateTime'))
+                        activity           = [string](Get-TriageProp $row @('ActivityDisplayName', 'activityDisplayName'))
+                        category           = [string](Get-TriageProp $row @('Category', 'category'))
+                        result             = [string](Get-TriageProp $row @('Result', 'result'))
+                        user               = [string](Get-TriageProp $row @('InitiatedByUPN', 'initiatedByUPN'))
+                        target             = $target
+                        modifiedProperties = [string](Get-TriageProp $row @('ModifiedProperties', 'modifiedProperties'))
+                    })
+                }
+                $result.DirectoryAudits = $audits.ToArray()
+            }
+        }
+        [void]$status.Add([pscustomobject]@{ key = 'IncludeAuditLogs'; status = $(if ($result.DirectoryAuditsError) { 'not-collected' } else { 'collected' }); reason = [string]$result.DirectoryAuditsError })
+    }
+    $result.Status = $status.ToArray()
+    return [pscustomobject]$result
+}
+
+function Get-TriageClientDocumentationRoot {
+    $candidates = New-Object System.Collections.Generic.List[string]
+    $configured = [string]$env:EOA_CLIENT_DOCUMENTATION_ROOT
+    if ($configured.Trim()) {
+        if (Test-Path -LiteralPath $configured.Trim()) { return $configured.Trim() }
+        return ''
+    }
+    foreach ($home in @([string]$env:USERPROFILE, [string]$env:OneDriveCommercial)) {
+        if (-not $home.Trim()) { continue }
+        [void]$candidates.Add((Join-Path $home 'Client Documentation - General'))
+        [void]$candidates.Add((Join-Path $home 'OneDrive - River Run Computers, Inc\Client Documentation - General'))
+    }
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate)) { return $candidate }
+    }
+    return ''
+}
+
+function Get-TriageIncidentSyncSettings {
+    $path = [string]$env:EOA_INCIDENT_SYNC_SETTINGS
+    if (-not $path.Trim()) {
+        $path = Join-Path (Split-Path $PSScriptRoot -Parent) (Join-Path 'web-runner' 'incident-sync.settings.json')
+    }
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    try {
+        return (Get-Content -LiteralPath $path -Raw -Encoding utf8 | ConvertFrom-Json)
+    }
+    catch { return $null }
+}
+
+function Test-TriageIncidentSyncReady {
+    param($Settings)
+    if (-not $Settings) { return $false }
+    $root = [string]$Settings.remoteRoot
+    if (-not $root.Trim()) { return $false }
+    $hostName = [string]$Settings.sshHost
+    if (-not $hostName.Trim()) { return (Test-Path -LiteralPath $root) }
+    $key = [string]$Settings.identityFile
+    return ($key.Trim() -and (Test-Path -LiteralPath $key))
+}
+
+function Sync-TriageClientIncidentFolder {
+    param(
+        [Parameter(Mandatory)][string]$LocalFolder,
+        [Parameter(Mandatory)][string]$Company,
+        [Parameter(Mandatory)][string]$TicketId,
+        $Settings
+    )
+    $relative = "$Company/Network Documentation/incidents/$TicketId"
+    $hostName = [string]$Settings.sshHost
+    if (-not $hostName.Trim()) {
+        $dest = [string]$Settings.remoteRoot
+        foreach ($part in @($Company, 'Network Documentation', 'incidents', $TicketId)) {
+            $dest = Join-Path $dest $part
+        }
+        if (-not (Test-Path -LiteralPath $dest)) {
+            New-Item -ItemType Directory -Path $dest -Force | Out-Null
+        }
+        Copy-Item -Path (Join-Path $LocalFolder '*') -Destination $dest -Force
+        return $dest
+    }
+    $remoteRoot = ([string]$Settings.remoteRoot).TrimEnd('/')
+    $sshBits = @('ssh', '-o', 'BatchMode=yes', '-o', 'IdentitiesOnly=yes', '-o', 'StrictHostKeyChecking=accept-new')
+    $key = [string]$Settings.identityFile
+    if ($key.Trim()) { $sshBits += @('-i', $key) }
+    $rcloneRemote = [string]$Settings.rcloneRemote
+    if ($rcloneRemote.Trim()) {
+        $mkdirTarget = ($relative -replace "'", "'\''")
+        $mkdir = "rclone mkdir -- '${rcloneRemote}:${mkdirTarget}'"
+        $sshArgs = [string[]]($sshBits | Select-Object -Skip 1)
+        & ssh @sshArgs $hostName $mkdir | Out-Null
+    }
+    # bash quotes the paths. rsync then quotes them again for the remote shell, so & in a client name stays in the path.
+    $quote = { param($Text) "'" + (($Text -replace "'", "'\''")) + "'" }
+    $local = $LocalFolder.TrimEnd('\', '/') + '/'
+    $dest = "${hostName}:${remoteRoot}/${relative}/"
+    $cmd = "rsync -a -e $(& $quote ($sshBits -join ' ')) -- $(& $quote $local) $(& $quote $dest)"
+    & bash -lc $cmd
+    if ($LASTEXITCODE -ne 0) { throw "rsync to the client documentation mount failed ($LASTEXITCODE)." }
+    return "$remoteRoot/$relative"
+}
+
+function Save-TriageClientIncidentLogs {
+    param(
+        [string]$CompanyName = '',
+        [string]$Ticket = '',
+        $Data = $null
+    )
+    $company = ([string]$CompanyName).Trim() -replace '[\\/:*?"<>|]', ''
+    $company = $company.Trim()
+    $ticketId = ([string]$Ticket) -replace '\D', ''
+    if (-not $company -or -not $ticketId) { return '' }
+    $root = Get-TriageClientDocumentationRoot
+    $sync = Get-TriageIncidentSyncSettings
+    $syncReady = Test-TriageIncidentSyncReady $sync
+    if (-not $root -and -not $syncReady) { return '' }
+    if ($root) {
+        $folder = Join-Path $root (Join-Path $company (Join-Path 'Network Documentation' (Join-Path 'incidents' $ticketId)))
+    }
+    else {
+        $folder = Join-Path ([IO.Path]::GetTempPath()) (Join-Path 'eoa-incidents' (Join-Path $company $ticketId))
+    }
+    if (-not (Test-Path -LiteralPath $folder)) {
+        New-Item -ItemType Directory -Path $folder -Force | Out-Null
+    }
+    $files = [ordered]@{
+        MessageTrace               = 'MessageTrace.csv'
+        Ual                        = 'UnifiedAudit.csv'
+        UalSignIns                 = 'UnifiedAuditSignIns.csv'
+        InboxRules                 = 'InboxRules.csv'
+        Forwards                   = 'MailboxForwarding.csv'
+        SignIns                    = 'SignIns.csv'
+        Alerts                     = 'Alerts.csv'
+        Dlp                        = 'Dlp.csv'
+        Files                      = 'FileActivity.csv'
+        Sharing                    = 'Sharing.csv'
+        Apps                       = 'Apps.csv'
+        DirectoryAudits            = 'DirectoryAudits.csv'
+        ConditionalAccessPolicies  = 'ConditionalAccess.csv'
+        SecurityGroups             = 'SecurityGroups.csv'
+        Blasts                     = 'Blasts.csv'
+        ReportedMessages           = 'ReportedMessages.csv'
+    }
+    foreach ($key in @($files.Keys)) {
+        $rows = @(ConvertTo-TriageArray (Get-TriageProp $Data @($key)) | Where-Object { $null -ne $_ })
+        if ($rows.Count -eq 0) { continue }
+        $rows | Export-Csv -LiteralPath (Join-Path $folder $files[$key]) -NoTypeInformation -Encoding UTF8
+    }
+    $notes = @(ConvertTo-TriageArray (Get-TriageProp $Data @('PullNotes')) | Where-Object { $_ })
+    if ($notes.Count -gt 0) {
+        Set-Content -LiteralPath (Join-Path $folder 'PullNotes.txt') -Value ($notes -join "`r`n") -Encoding UTF8
+    }
+    if ($syncReady) {
+        return (Sync-TriageClientIncidentFolder -LocalFolder $folder -Company $company -TicketId $ticketId -Settings $sync)
+    }
+    return $folder
+}
+
+function Invoke-TriagePlannedLogPull {
+    param(
+        [Parameter(Mandatory)][string]$Mailbox,
+        [int]$Days = 1,
+        [string[]]$Logs = @(),
+        [string]$Note = '',
+        [Parameter(Mandatory)][string]$RecordUid,
+        [Parameter(Mandatory)][string]$Login,
+        [string]$Client = '',
+        [string]$Ticket = '',
+        [string]$TenantId = '',
+        [scriptblock]$OnStatus,
+        $SignInSlot = $null,
+        [string]$Company = ''
+    )
+    if ($Login.Trim() -notmatch '^[^@\s]+@[^@\s]+\.[^@\s]+$') {
+        throw 'The Keeper account has no Microsoft email, so the silent sign-in cannot start.'
+    }
+    if ($SignInSlot -and -not ($Ticket -replace '\D', '')) { $SignInSlot = $null }
+    if ($SignInSlot -and -not (Get-Command Enter-TriageSignInSlot -ErrorAction SilentlyContinue)) {
+        Import-Module (Join-Path $PSScriptRoot 'TriageSignInSlot.psm1') -Force
+    }
+    if ($Days -lt 1) { $Days = 1 }
+    if ($Days -gt 90) { $Days = 90 }
+    $mapped = ConvertTo-TriageBecAuditLogs -Keys $Logs
+    $report = {
+        param($Text)
+        if ($OnStatus) { & $OnStatus ([string]$Text) }
+    }
+    $graphToken = $null
+    $exoToken = $null
+    $material = $null
+    $connectedExo = $false
+    try {
+        if (-not (Get-Command Get-KeeperMicrosoftToken -ErrorAction SilentlyContinue)) {
+            Import-Module (Join-Path $PSScriptRoot 'KeeperClientLogin.psm1') -Force
+        }
+        if (-not @($mapped.Logs).Count -and -not @($mapped.GraphCustom).Count) {
+            $skip = ''
+            if (@($mapped.Skipped).Count) { $skip = ' Not downloaded here: ' + ($mapped.Skipped -join ', ') + '.' }
+            return [pscustomobject]@{
+                Days         = $Days
+                PullNotes    = @("The log plan did not name a log this pull can download.$skip")
+                useMcpLogs   = $true
+                logPlanNote  = $Note
+                mcpSources   = @()
+                skippedLogs  = @($mapped.Skipped)
+                collectedLogs = @()
+            }
+        }
+        $exoNames = @{ trace = 'message trace'; ual = 'unified audit'; sharing = 'sharing'; files = 'file activity'; dlp = 'DLP'; rules = 'inbox rules'; forwarding = 'mailbox forwarding'; ualsignins = 'unified audit sign-in events' }
+        $wantSignIns = $mapped.Logs -contains 'signins'
+        $exoLogs = New-Object System.Collections.Generic.List[string]
+        if ($wantSignIns) { [void]$exoLogs.Add('ualsignins') }
+        foreach ($log in $mapped.Logs) { if ($exoNames.ContainsKey($log)) { [void]$exoLogs.Add($log) } }
+        $graphLogs = New-Object System.Collections.Generic.List[string]
+        foreach ($log in $mapped.Logs) { if ($log -in @('signins', 'alerts', 'apps')) { [void]$graphLogs.Add($log) } }
+        $tenant = $TenantId.Trim()
+        $order = New-Object System.Collections.Generic.List[string]
+        $collected = New-Object System.Collections.Generic.List[string]
+        $exoNotes = New-Object System.Collections.Generic.List[string]
+        $graphNotes = New-Object System.Collections.Generic.List[string]
+        # Exchange Online first: unified audit keeps sign-ins on any license, Graph sign-ins need Entra ID P1/P2.
+        # The shared browser is held only while the Keeper material and the Exchange token are read.
+        $exoToken = $null
+        $exoError = ''
+        $exoOk = $false
+        if ($SignInSlot) { Enter-TriageSignInSlot -Slot $SignInSlot -TicketId $Ticket -Company $Company }
+        try {
+            if (-not $material) {
+                try { $material = Get-KeeperSigninMaterial -RecordUid $RecordUid } catch { throw 'Keeper vault could not be read.' }
+            }
+            & $report 'Signing in to Exchange Online with the Keeper account.'
+            [void]$order.Add('exchange-signin')
+            $exoToken = Get-KeeperMicrosoftToken -RecordUid $RecordUid -Login $Login.Trim() -Scopes @('https://outlook.office365.com/.default') -TenantId $tenant -ClientId 'fb78d390-0c51-40cd-8e17-fdbfab77341b' -RedirectUri 'https://login.microsoftonline.com/common/oauth2/nativeclient' -Material $material
+        }
+        catch {
+            if ($_.Exception.Message -eq 'Keeper vault could not be read.') { throw }
+            $exoError = Get-TriageRedactedError -Message $_.Exception.Message -Login $Login
+        }
+        finally {
+            if ($SignInSlot) { Exit-TriageSignInSlot -Slot $SignInSlot -TicketId $Ticket }
+        }
+        if ($exoToken) {
+            try {
+                if (-not $tenant) { $tenant = Get-TriageTokenTenantId -Token $exoToken }
+                if (-not $tenant) { throw 'The Exchange token did not include a tenant.' }
+                & $report 'Connecting Exchange Online with the Keeper token.'
+                Connect-TriageExchangeWithToken -AccessToken $exoToken -Organization $tenant
+                $connectedExo = $true
+                $exoOk = $true
+            }
+            catch { $exoError = Get-TriageRedactedError -Message $_.Exception.Message -Login $Login }
+            finally {
+                $exoToken = $null
+                $exoStep = Get-TriageTotpStep
+            }
+        }
+        else { $exoStep = Get-TriageTotpStep }
+        $exoData = $null
+        if ($exoOk -and -not $exoLogs.Count) {
+            [void]$exoNotes.Add('Exchange Online signed in with the Keeper account before Graph. This plan needed no Exchange data.')
+        }
+        elseif ($exoOk) {
+            if ($SignInSlot) {
+                Set-TriageInvestigationPhase -Slot $SignInSlot -TicketId $Ticket -Company $Company -Phase 'downloading' -Detail 'Downloading Exchange Online logs.'
+            }
+            & $report 'Downloading Exchange Online logs: unified audit sign-ins first.'
+            [void]$order.Add('exchange-pull')
+            $wantItems = $Note -match '(?i)mailbox activity|around the (two )?logins|around the sign-ins|after the sign-in|mail items'
+            $exoData = Invoke-TriagePlannedAudit -Mailbox $Mailbox -Client $Client -Ticket $Ticket -Days $Days -Logs $exoLogs.ToArray() -Graph $false -Exchange $true -EnableAudit -MailboxActivity:([bool]$wantItems)
+            foreach ($item in @($exoData.PullNotes)) { if ($item) { [void]$exoNotes.Add([string]$item) } }
+            if (-not (Get-TriageProp $exoData @('Failed'))) {
+                foreach ($log in $exoLogs) {
+                    if ($log -eq 'ualsignins' -and -not (Get-TriageProp $exoData @('UalSignInsSearched'))) { continue }
+                    if ($log -eq 'rules' -and -not $exoData.PSObject.Properties['InboxRules']) { continue }
+                    if ($log -eq 'forwarding' -and -not $exoData.PSObject.Properties['Forwards']) { continue }
+                    [void]$collected.Add($log)
+                }
+            }
+            $pulledNames = @($collected | Where-Object { $exoNames.ContainsKey($_) } | ForEach-Object { $exoNames[$_] })
+            $what = if ($pulledNames.Count) { 'Pulled from Exchange: ' + ($pulledNames -join ', ') + '.' } else { 'No Exchange data was pulled.' }
+            [void]$exoNotes.Insert(0, ('Exchange Online signed in with the Keeper account before Graph. {0}' -f $what))
+        }
+        else {
+            $missed = @($exoLogs | ForEach-Object { $exoNames[$_] })
+            [void]$exoNotes.Add(('Exchange Online sign-in failed: {0}. Not pulled because of that: {1}.' -f $exoError, ($missed -join ', ')))
+        }
+
+        $graphOk = $false
+        $graphError = ''
+        $graphData = $null
+        $premium = $null
+        $licenseNote = ''
+        $graphDays = $Days
+        $customKeys = @($mapped.GraphCustom)
+        $customPull = $null
+        if ($graphLogs.Count -or $customKeys.Count) {
+            if ($SignInSlot -and (Get-TriageTotpStep) -le $exoStep) {
+                Set-TriageInvestigationPhase -Slot $SignInSlot -TicketId $Ticket -Company $Company -Phase 'waiting-for-code' -Detail 'Waiting for the next authenticator code before the Graph sign-in.'
+            }
+            if ((Get-TriageTotpStep) -le $exoStep) {
+                & $report 'Waiting for the next authenticator code before the Graph sign-in.'
+                Wait-TriageNextTotpStep -AfterStep $exoStep
+            }
+            $graphScopes = @('AuditLog.Read.All', 'User.Read.All', 'Application.Read.All', 'SecurityEvents.Read.All', 'Directory.Read.All')
+            if ($customKeys -contains 'IncludeMfaCoverage') { $graphScopes += @('Policy.Read.All', 'UserAuthenticationMethod.Read.All', 'GroupMember.Read.All') }
+            if ($customKeys -contains 'IncludeConditionalAccessPolicies' -and $graphScopes -notcontains 'Policy.Read.All') { $graphScopes += 'Policy.Read.All' }
+            if ($SignInSlot) { Enter-TriageSignInSlot -Slot $SignInSlot -TicketId $Ticket -Company $Company }
+            try {
+                & $report 'Signing in to Graph with the Keeper account.'
+                [void]$order.Add('graph-signin')
+                $graphToken = Get-KeeperMicrosoftToken -RecordUid $RecordUid -Login $Login.Trim() -Scopes $graphScopes -TenantId $tenant -Material $material
+            }
+            catch { $graphError = Get-TriageRedactedError -Message $_.Exception.Message -Login $Login }
+            finally {
+                if ($SignInSlot) { Exit-TriageSignInSlot -Slot $SignInSlot -TicketId $Ticket }
+            }
+            if ($graphToken) {
+                try {
+                    if (-not (Get-Command Set-GraphRestBearerToken -ErrorAction SilentlyContinue)) {
+                        Import-Module (Join-Path $PSScriptRoot 'ExportUtils.psm1') -Global -DisableNameChecking
+                    }
+                    Set-GraphRestBearerToken -Token $graphToken
+                    if (-not $tenant) { $tenant = Get-TriageTokenTenantId -Token $graphToken }
+                    $graphOk = $true
+                }
+                catch { $graphError = Get-TriageRedactedError -Message $_.Exception.Message -Login $Login }
+                finally { $graphToken = $null }
+            }
+            if ($graphOk -and $graphLogs.Contains('signins')) {
+                $premium = Test-TriageGraphPremium
+                if ($premium -eq $false) {
+                    [void]$graphLogs.Remove('signins')
+                    $licenseNote = 'Graph sign-in logs need Entra ID P1/P2; this tenant does not have it. Download the interactive sign-in log from the Entra portal and upload that CSV on this review.'
+                }
+                elseif ($Days -gt 30) {
+                    $graphDays = 30
+                    $licenseNote = ('Graph keeps 30 days of sign-in logs with Entra ID P1/P2, so the Graph pull used 30 days instead of {0}.' -f $Days)
+                }
+            }
+            if ($graphOk -and $graphLogs.Count) {
+                if ($SignInSlot) {
+                    Set-TriageInvestigationPhase -Slot $SignInSlot -TicketId $Ticket -Company $Company -Phase 'downloading' -Detail 'Downloading Graph logs.'
+                }
+                & $report 'Downloading Graph logs.'
+                [void]$order.Add('graph-pull')
+                $graphData = Invoke-TriagePlannedAudit -Mailbox $Mailbox -Client $Client -Ticket $Ticket -Days $graphDays -Logs $graphLogs.ToArray() -Graph $true -Exchange $false
+                foreach ($item in @($graphData.PullNotes)) {
+                    if ($item -and [string]$item -notmatch '^Exchange Online was not signed in for this pull') { [void]$graphNotes.Add([string]$item) }
+                }
+                if (-not (Get-TriageProp $graphData @('Failed'))) {
+                    foreach ($log in $graphLogs) {
+                        if ($log -eq 'signins' -and (Get-TriageProp $graphData @('SignInsNonPremium'))) {
+                            $licenseNote = 'Graph sign-in logs need Entra ID P1/P2; this tenant does not have it. Download the interactive sign-in log from the Entra portal and upload that CSV on this review.'
+                            continue
+                        }
+                        [void]$collected.Add($log)
+                    }
+                }
+            }
+            if ($graphOk -and $customKeys.Count) {
+                & $report 'Downloading Graph security posture, conditional access, and directory audit.'
+                $customPull = Invoke-TriageGraphCustomPulls -Mailbox $Mailbox -Days $Days -Keys $customKeys
+            }
+            elseif ($customKeys.Count) {
+                $why = "Graph sign-in failed: $graphError"
+                $customPull = [pscustomobject]@{
+                    Status                    = @(foreach ($key in $customKeys) { [pscustomobject]@{ key = $key; status = 'not-collected'; reason = $why } })
+                    MfaPosture                = $null
+                    MfaPostureError           = $(if ($customKeys -contains 'IncludeMfaCoverage') { $why } else { '' })
+                    SecurityGroups            = $null
+                    SecurityGroupsError       = $(if ($customKeys -contains 'IncludeMfaCoverage') { $why } else { '' })
+                    ConditionalAccessPolicies = $null
+                    ConditionalAccessError    = $(if ($customKeys -contains 'IncludeConditionalAccessPolicies') { $why } else { '' })
+                    DirectoryAudits           = $null
+                    DirectoryAuditsError      = $(if ($customKeys -contains 'IncludeAuditLogs') { $why } else { '' })
+                }
+            }
+            if ($graphOk) { [void]$graphNotes.Insert(0, 'Graph signed in with the Keeper account after Exchange Online.') }
+            else {
+                $missedGraph = New-Object System.Collections.Generic.List[string]
+                foreach ($log in $graphLogs) { [void]$missedGraph.Add([string]$log) }
+                foreach ($key in $customKeys) { [void]$missedGraph.Add([string]$key) }
+                [void]$graphNotes.Add(('Graph sign-in failed: {0}. Not pulled because of that: {1}.' -f $graphError, ($missedGraph -join ', ')))
+            }
+        }
+        $material = $null
+
+        $sources = New-Object System.Collections.Generic.List[string]
+        $ualCount = [int](Get-TriageProp $exoData @('UalSignInCount'))
+        $graphCount = [int](Get-TriageProp $graphData @('GraphSignInCount'))
+        if ($collected.Contains('ualsignins')) { [void]$sources.Add(('the unified audit log ({0} events)' -f $ualCount)) }
+        if ($collected.Contains('signins')) { [void]$sources.Add(('Graph ({0} events)' -f $graphCount)) }
+        $sourceNote = ''
+        if ($wantSignIns) {
+            $sourceNote = if ($sources.Count) { 'Sign-in source: ' + ($sources -join ' and ') + '.' } else { 'Sign-ins were not collected: neither the unified audit log nor Graph returned sign-ins for this pull.' }
+            if ($licenseNote) { $sourceNote = "$sourceNote $licenseNote" }
+        }
+
+        # One line per planned log key, so the review queue shows what really came back and why the rest did not.
+        $planStatus = New-Object System.Collections.Generic.List[object]
+        $customStatus = @{}
+        if ($customPull) {
+            foreach ($entry in @($customPull.Status)) {
+                if ($entry -and [string]$entry.key) { $customStatus[[string]$entry.key] = $entry }
+            }
+        }
+        foreach ($key in @($Logs | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ } | Select-Object -Unique)) {
+            if ($customStatus.ContainsKey($key)) {
+                [void]$planStatus.Add($customStatus[$key])
+                continue
+            }
+            if (@($mapped.Skipped) -contains $key) {
+                $graphList = $key -in @('IncludeMfaCoverage', 'IncludeConditionalAccessPolicies', 'IncludeAuditLogs')
+                $skipReason = if ($graphList) { 'not collected' } else { 'The audit command cannot select this log.' }
+                [void]$planStatus.Add([pscustomobject]@{ key = $key; status = $(if ($graphList) { 'not-collected' } else { 'skipped' }); reason = $skipReason })
+                continue
+            }
+            $short = [string](@((ConvertTo-TriageBecAuditLogs -Keys @($key)).Logs) | Select-Object -First 1)
+            $got = $collected.Contains($short) -or ($short -eq 'signins' -and $collected.Contains('ualsignins'))
+            $reason = ''
+            if (-not $got) {
+                if ($exoNames.ContainsKey($short)) {
+                    $reason = if (-not $exoOk) { "Exchange Online sign-in failed: $exoError" } else { 'Exchange Online signed in, but this log did not come back. See the pull notes.' }
+                }
+                elseif ($short -eq 'signins') { $reason = $sourceNote }
+                elseif ($order.Contains('graph-signin') -and -not $graphOk) { $reason = "Graph sign-in failed: $graphError" }
+                else { $reason = 'Graph did not return this log. See the pull notes.' }
+            }
+            [void]$planStatus.Add([pscustomobject]@{ key = $key; status = $(if ($got) { 'collected' } else { 'not-collected' }); reason = $reason })
+        }
+
+        $data = [ordered]@{ Days = $Days }
+        foreach ($key in @('MessageTrace', 'Ual', 'UalSignIns', 'Dlp', 'Files', 'Sharing', 'Blasts', 'ReportedMessages', 'InboxRules', 'Forwards', 'AuditState')) {
+            if ($exoData -and $exoData.PSObject.Properties[$key]) { $data[$key] = $exoData.$key }
+        }
+        foreach ($key in @('SignIns', 'Alerts', 'Apps', 'MfaPosture')) {
+            if ($graphData -and $graphData.PSObject.Properties[$key]) { $data[$key] = $graphData.$key }
+        }
+        if ($customPull) {
+            foreach ($name in @('MfaPosture', 'SecurityGroups', 'ConditionalAccessPolicies', 'DirectoryAudits')) {
+                if ($null -ne $customPull.$name) { $data[$name] = $customPull.$name }
+            }
+            foreach ($name in @('MfaPostureError', 'SecurityGroupsError', 'ConditionalAccessError', 'DirectoryAuditsError')) {
+                $text = [string]$customPull.$name
+                if ($text.Trim()) { $data[$name] = $text.Trim() }
+            }
+        }
+        $case = ''
+        foreach ($part in @($exoData, $graphData)) { if ([string](Get-TriageProp $part @('McpCase'))) { $case = [string](Get-TriageProp $part @('McpCase')) } }
+        $notes = New-Object System.Collections.Generic.List[string]
+        foreach ($item in $exoNotes) { [void]$notes.Add($item) }
+        foreach ($item in $graphNotes) { [void]$notes.Add($item) }
+        if ($sourceNote) { [void]$notes.Add($sourceNote) }
+        if ($Note.Trim()) { [void]$notes.Add(('Log plan: {0}' -f $Note.Trim())) }
+        if (@($mapped.Skipped).Count) {
+            $graphLists = @('IncludeMfaCoverage', 'IncludeConditionalAccessPolicies', 'IncludeAuditLogs')
+            $notCollected = @($mapped.Skipped | Where-Object { $_ -in $graphLists })
+            $auditSkipped = @($mapped.Skipped | Where-Object { $_ -notin $graphLists })
+            if ($notCollected.Count) { [void]$notes.Add(('Not collected: {0}.' -f ($notCollected -join ', '))) }
+            if ($auditSkipped.Count) { [void]$notes.Add(('Not downloaded by this pull: {0}. The audit command cannot select those logs.' -f ($auditSkipped -join ', '))) }
+        }
+        $data.PullNotes = $notes.ToArray()
+        $data.McpCase = $case
+        $data.useMcpLogs = $true
+        $data.logPlanNote = $Note
+        $data.mcpSources = @(if ($case) { ConvertTo-TriageMcpSources -Logs $collected.ToArray() })
+        $data.skippedLogs = @($mapped.Skipped)
+        # The audit reply always carries every list, so the review needs to know which ones were downloaded.
+        $data.collectedLogs = $collected.ToArray()
+        $data.planStatus = $planStatus.ToArray()
+        $data.signInSources = @($(if ($collected.Contains('ualsignins')) { 'unified audit log' }), $(if ($collected.Contains('signins')) { 'Graph' }) | Where-Object { $_ })
+        $data.signInNote = $sourceNote
+        $data.ualSignInCount = $ualCount
+        $data.graphSignInCount = $graphCount
+        $data.graphSignInsLicensed = $(if ($premium -eq $false -or (Get-TriageProp $graphData @('SignInsNonPremium')) -or (Get-TriageProp $exoData @('SignInsNonPremium'))) { $false } elseif ($premium) { $true } else { $null })
+        $data.exchangeSignIn = [pscustomobject]@{ ok = $exoOk; error = $exoError }
+        $data.graphSignIn = [pscustomobject]@{ attempted = $order.Contains('graph-signin'); ok = $graphOk; error = $graphError }
+        $data.signInOrder = $order.ToArray()
+        $data.tenantChanges = @(ConvertTo-TriageArray (Get-TriageProp $exoData @('TenantChanges')))
+        $companyName = if ($Client.Trim()) { $Client.Trim() } else { $Company.Trim() }
+        try {
+            $incidentFolder = Save-TriageClientIncidentLogs -CompanyName $companyName -Ticket $Ticket -Data ([pscustomobject]$data)
+            if ($incidentFolder) {
+                [void]$notes.Add(('Logs saved to {0}.' -f $incidentFolder))
+                $data.PullNotes = $notes.ToArray()
+                $data.incidentFolder = $incidentFolder
+            }
+        }
+        catch {
+            [void]$notes.Add('Logs were not copied to the client documentation folder.')
+            $data.PullNotes = $notes.ToArray()
+        }
+        return [pscustomobject]$data
+    }
+    finally {
+        $graphToken = $null
+        $exoToken = $null
+        $material = $null
+        if (Get-Command Clear-GraphRestBearerToken -ErrorAction SilentlyContinue) { Clear-GraphRestBearerToken }
+        if ($connectedExo -and (Get-Command Disconnect-ExchangeOnline -ErrorAction SilentlyContinue)) {
+            $others = @()
+            if ($SignInSlot -and (Get-Command Get-TriageInvestigationBoard -ErrorAction SilentlyContinue)) {
+                $others = @(Get-TriageInvestigationBoard -Slot $SignInSlot | Where-Object { $_.ticketId -ne (($Ticket -replace '\D', '')) })
+            }
+            $mine = @()
+            if (Get-Command Get-ConnectionInformation -ErrorAction SilentlyContinue) {
+                try {
+                    $mine = @(Get-ConnectionInformation -ErrorAction SilentlyContinue | Where-Object {
+                            [string]$_.TenantID -eq $tenant -or [string]$_.TenantId -eq $tenant
+                        })
+                } catch { $mine = @() }
+            }
+            $scoped = $false
+            $cmd = Get-Command Disconnect-ExchangeOnline
+            foreach ($conn in $mine) {
+                $connectionId = [string]$conn.ConnectionId
+                if ($connectionId -and $cmd.Parameters.ContainsKey('ConnectionId')) {
+                    try { Disconnect-ExchangeOnline -ConnectionId $connectionId -Confirm:$false -ErrorAction SilentlyContinue | Out-Null } catch { }
+                    $scoped = $true
+                }
+            }
+            if (-not $scoped -and $others.Count -eq 0) {
+                try { Disconnect-ExchangeOnline -Confirm:$false -ErrorAction SilentlyContinue | Out-Null } catch { }
+            }
+        }
     }
 }
 
@@ -3828,12 +5017,17 @@ function Get-TriageTicketContact {
 function Get-TriageMemberberryPaths {
     param([string]$Root = '')
     $candidate = $Root
-    if ([string]::IsNullOrWhiteSpace($candidate)) { $candidate = 'C:\Git\memberberry' }
+    if ([string]::IsNullOrWhiteSpace($candidate)) { $candidate = Get-TriageMemberberryDefaultRoot }
+    if (-not (Test-TriagePathUsable $candidate)) { return $null }
     $configPath = Join-Path $candidate 'config.json'
-    if (-not (Test-Path -LiteralPath $configPath)) {
-        $fallback = Join-Path $env:USERPROFILE 'Documents\memberberry'
-        $fallbackConfig = Join-Path $fallback 'config.json'
-        if (-not (Test-Path -LiteralPath $fallbackConfig)) { return $null }
+    if (-not (Test-TriagePathUsable $configPath)) {
+        $fallback = if ([System.IO.Path]::DirectorySeparatorChar -eq '/') {
+            if ($env:HOME) { Join-Path $env:HOME 'memberberry' } else { '' }
+        } else {
+            Join-Path $env:USERPROFILE 'Documents\memberberry'
+        }
+        $fallbackConfig = if ($fallback) { Join-Path $fallback 'config.json' } else { '' }
+        if (-not (Test-TriagePathUsable $fallbackConfig)) { return $null }
         $candidate = $fallback
         $configPath = $fallbackConfig
     }
@@ -4299,16 +5493,21 @@ function Add-TriageMemberberryClientNote {
     param(
         [Parameter(Mandatory)][string]$Client,
         [Parameter(Mandatory)][string]$Note,
-        [string]$Root = 'C:\Git\memberberry'
+        [string]$Root = ''
     )
+    if ([string]::IsNullOrWhiteSpace($Root)) { $Root = Get-TriageMemberberryDefaultRoot }
     $clientName = $Client.Trim()
     $line = ($Note -replace '[\r\n]+', ' ').Trim()
     if (-not $clientName) { throw 'Enter the Memberberry client name before saving.' }
     if (-not $line) { throw 'Enter the note to add before saving.' }
-    $python = Join-Path $Root 'mcp\.venv\Scripts\python.exe'
-    $package = Join-Path $Root 'mcp\src'
-    if (-not (Test-Path -LiteralPath $python)) { throw 'Memberberry is not available on this PC.' }
-    if (-not (Test-Path -LiteralPath (Join-Path $package 'memberberry_mcp\store.py'))) { throw 'Memberberry is not available on this PC.' }
+    $python = if ([System.IO.Path]::DirectorySeparatorChar -eq '/') {
+        Join-Path $Root 'mcp/.venv/bin/python'
+    } else {
+        Join-Path $Root 'mcp\.venv\Scripts\python.exe'
+    }
+    $package = Join-Path $Root 'mcp/src'
+    if (-not (Test-TriagePathUsable $python)) { throw 'Memberberry is not available on this PC.' }
+    if (-not (Test-TriagePathUsable (Join-Path $package 'memberberry_mcp/store.py'))) { throw 'Memberberry is not available on this PC.' }
     $code = @'
 import json, os, sys
 sys.path.insert(0, os.environ["MB_SRC"])
@@ -4430,10 +5629,24 @@ print(asyncio.run(remember(os.environ["MV_TEXT"], space=os.environ.get("MV_SPACE
 function Get-TriageMemoryVaultCommand {
     param([string]$Root = '')
     $candidate = $Root
-    if ([string]::IsNullOrWhiteSpace($candidate)) { $candidate = 'C:\tools\memory-vault' }
-    $python = Join-Path $candidate '.venv\Scripts\python.exe'
-    if (-not (Test-Path -LiteralPath $python)) { return $null }
-    if (-not (Test-Path -LiteralPath (Join-Path $candidate 'src\cli.py'))) { return $null }
+    if ([string]::IsNullOrWhiteSpace($candidate)) {
+        if ($env:MEMORY_VAULT_ROOT) { $candidate = $env:MEMORY_VAULT_ROOT }
+        elseif ([System.IO.Path]::DirectorySeparatorChar -eq '/') {
+            foreach ($p in @('/opt/memory-vault', $(if ($env:HOME) { Join-Path $env:HOME 'tools/memory-vault' } else { '' }))) {
+                if ($p -and (Test-TriagePathUsable $p)) { $candidate = $p; break }
+            }
+            if ([string]::IsNullOrWhiteSpace($candidate)) { return $null }
+        }
+        else { $candidate = 'C:\tools\memory-vault' }
+    }
+    if (-not (Test-TriagePathUsable $candidate)) { return $null }
+    $python = if ([System.IO.Path]::DirectorySeparatorChar -eq '/') {
+        Join-Path $candidate '.venv/bin/python'
+    } else {
+        Join-Path $candidate '.venv\Scripts\python.exe'
+    }
+    if (-not (Test-TriagePathUsable $python)) { return $null }
+    if (-not (Test-TriagePathUsable (Join-Path $candidate 'src/cli.py'))) { return $null }
     return [pscustomobject]@{ Python = $python; Root = $candidate }
 }
 
@@ -4892,7 +6105,8 @@ function Invoke-TriageMemberberryNote {
         [string]$MemberberryRoot = '',
         [string]$MemoryVaultRoot = '',
         [string]$Revision = '',
-        [string]$CurrentDrafts = ''
+        [string]$CurrentDrafts = '',
+        [string]$TechnicianName = ''
     )
     $wantedFirst = $Audience.Trim().ToLowerInvariant()
     if ($wantedFirst -eq 'alert') {
@@ -4945,6 +6159,10 @@ function Invoke-TriageMemberberryNote {
                 $greetName = Get-TriageMemberberryGreetingName -Record $client.Record -Contact $contactName
             }
         }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($TechnicianName)) {
+        if (-not $mbSettings) { $mbSettings = Get-TriageMemberberrySettings -SettingsPath '' }
+        $mbSettings | Add-Member -NotePropertyName TechnicianName -NotePropertyValue $TechnicianName.Trim() -Force
     }
     $globalBrief = ''
     $clientExceptionBrief = ''
@@ -5043,7 +6261,7 @@ WHAT WAS FOUND
 REMEDIATION TAKEN
 Only steps listed as taken. If none were run, write that no remediation steps were run in this session.
 REMEDIATION RECOMMENDED
-Steps the investigation suggested that are not in the taken list. Do not recommend collecting unified audit, file sharing, DLP, or sign-in logs. The check downloads those. Use the rows in the pack. An empty list was checked and had no rows. If the pack says a source was not collected, say that once under WHAT WAS FOUND, not as a task for the reader.
+Steps the investigation suggested that are not in the taken list. Do not recommend collecting a log that was not in the plan. A missing log was not collected. Do not say the check always downloads unified audit, sharing, DLP, or sign-ins. Use the rows in the pack. An empty list was checked and had no rows. If the pack says a source was not collected, say that once under WHAT WAS FOUND, not as a task for the reader.
 REMAINING RISK
 PREPARED BY
 The technician name and the local time from the brief.
@@ -5207,4 +6425,380 @@ The ticket already confirms this incident. Do not re-argue whether it happened. 
     }
 }
 
-Export-ModuleMember -Function Get-TriageFreemailDomains, Get-TriageLayer, Get-TriageHeaderText, ConvertFrom-TriageMessageHeader, Get-TriageClassification, Get-TriageImpersonationMatch, Merge-TriageTraceLegs, ConvertTo-TriageUtc, Get-TriageLocalZoneLabel, ConvertTo-TriagePresentedTime, Get-TriageDnsHost, Test-TriageMxPointsAtEop, Test-TriageConfigFindings, Get-TriageOrcaSummary, Get-TriageBlockTarget, New-TriageActionScript, New-TriageTicketNote, New-TriageClientEmail, Get-TriageCommandToken, Test-TriageConfigModuleInstalled, Update-TriagePackOutputs, Get-TriagePackView, Set-TriageVerdictOverride, Get-TriagePacks, Get-TriageClientNotes, Set-TriageClientNotes, Get-TriagePackFileContent, Invoke-TriageWorkerCommand, ConvertTo-TriageRows, Get-TriageRemediationItems, Invoke-TriageRemediation, Get-TriageAiSettings, Set-TriageAiSettings, New-TriageAiReviewBrief, Get-TriageAiReviewRequest, ConvertFrom-TriageAiResponse, ConvertTo-TriageAiPlainText, Invoke-TriageAiReview, Get-TriageBecRemediations, New-TriageBecReviewBrief, Get-TriageRiverRunGuidance, Invoke-TriageBecReview, Get-TriageBecWindow, ConvertFrom-TriageBecRepull, ConvertFrom-TriageBecRepullLogs, Get-TriageBecFollowUpPlan, Test-TriageConfirmedIncident, ConvertFrom-TriageStoreSuggestions, Add-TriageMemberberryClientNote, Add-TriageMemoryVaultNote, ConvertFrom-TriageLogPlanText, New-TriageLogPlanBrief, Get-TriageLogFolderInventory, Test-TriageLogReportFolder, Invoke-TriageLogPlan, Get-TriageTicketCompany, Get-TriageTicketContact, Get-TriageMemberberrySettings, ConvertTo-TriageMemberberryClientBrief, Find-TriageMemberberryClient, ConvertFrom-TriageMemoryVaultText, New-TriageMemberberryNoteBrief, ConvertFrom-TriageMemberberryNote, Invoke-TriageMemberberryNote, Remove-TriageOperationalNotes, New-TriageClientEmailBody, Compress-TriageAlertLogs, Add-TriageAlertReviewBanner, New-TriageAlertReviewBrief, Get-TriageMemberberryGlobalRecord, ConvertTo-TriageMemberberryExceptionBrief, Get-TriageBecVerdict, Get-TriageEvidenceRules, Get-TriageBecReviewSystemPrompt, Test-TriageCompromiseEvidence, Remove-TriageUngatedCredentialReset, ConvertFrom-TriageAiStreamDelta
+function Get-TriageCentralGreeting {
+    param([datetime]$Now = (Get-Date))
+    $zone = $null
+    foreach ($id in @('Central Standard Time', 'America/Chicago')) {
+        try { $zone = [TimeZoneInfo]::FindSystemTimeZoneById($id); break } catch { $zone = $null }
+    }
+    $hour = if ($zone) { [TimeZoneInfo]::ConvertTime($Now, $zone).Hour } else { $Now.ToUniversalTime().AddHours(-6).Hour }
+    if ($hour -lt 12) { return 'Good morning' }
+    if ($hour -lt 17) { return 'Good afternoon' }
+    return 'Good evening'
+}
+
+function Get-TriageClientFirstName {
+    param([string]$Contact)
+    $name = ([string]$Contact).Trim()
+    if (-not $name -or $name -match '@') { return '' }
+    $first = (($name -split '\s+')[0]).Trim('.,')
+    if ($first -notmatch '^[A-Za-z][A-Za-z''-]{1,}$') { return '' }
+    if ($first -match '^(?i)contact|unknown|user|customer|client$') { return '' }
+    return $first
+}
+
+function Test-TriageClientNoteNeedsName {
+    param([string]$Note, [string]$Contact)
+    $first = Get-TriageClientFirstName -Contact $Contact
+    if (-not $first) { return $false }
+    $note = ([string]$Note).Trim()
+    if (-not $note) { return $true }
+    if ($note -match '(?i)^no questions for the client\.?$') { return $false }
+    $opening = ([regex]::Split($note, "`r?`n") | Select-Object -First 1)
+    return [string]$opening -notmatch ('(?i)\b{0}\b' -f [regex]::Escape($first))
+}
+
+function Test-TriageClientNoteNeedsBreaks {
+    param([string]$Note)
+    $note = ([string]$Note).Trim()
+    if (-not $note -or $note -match '(?i)^no questions for the client\.?$') { return $false }
+    if ($note.Contains('\n') -or $note -match '(?i)<br') { return $true }
+    return $note -notmatch "(?m)^Good (morning|afternoon|evening)[^\r\n]*\r?\n\r?\n\S"
+}
+
+function Format-TriageClientNoteLayout {
+    param(
+        [string]$Text,
+        [string]$Greeting = '',
+        [string]$FirstName = '',
+        [string]$CloserName = ''
+    )
+    $raw = [string]$Text
+    if (-not $raw.Trim()) { return '' }
+    $raw = [regex]::Replace($raw, '(?i)<br\s*/?>', "`n")
+    $raw = [regex]::Replace($raw, '(?i)</p\s*>', "`n")
+    $raw = [regex]::Replace($raw, '(?i)<[^>]+>', '')
+    $raw = [regex]::Replace($raw, '\\\\r\\\\n|\\\\n|\\\\r', "`n")
+    $lines = New-Object System.Collections.Generic.List[string]
+    foreach ($line in ($raw -split "`r?`n")) {
+        $line = $line.Trim()
+        if ($line) { [void]$lines.Add($line) }
+    }
+    $greetingLine = ''
+    $body = New-Object System.Collections.Generic.List[string]
+    $closer = ([string]$CloserName).Trim()
+    $sawGreeting = $false
+    foreach ($line in $lines) {
+        if (-not $sawGreeting -and $line -match '^(?i)Good (morning|afternoon|evening)\b') {
+            $sawGreeting = $true
+            $match = [regex]::Match($line, '^(?i)(Good (?:morning|afternoon|evening)(?:,\s+[A-Z][A-Za-z''-]+)?)[,.]?\s*(.*)$')
+            if ($match.Success) {
+                $greetingLine = $match.Groups[1].Value.Trim().TrimEnd(',') + ','
+                $rest = $match.Groups[2].Value.Trim()
+                if ($rest) { [void]$body.Add($rest) }
+            }
+            else { $greetingLine = $line }
+            continue
+        }
+        if ($closer -and $line -eq $closer) { continue }
+        if ($closer -and $line -match '^(?i)thanks[,.!]?\s*$|thank you[,.!]?\s*$|regards[,.!]?\s*$|sincerely[,.!]?\s*$') { continue }
+        [void]$body.Add($line)
+    }
+    if (-not $greetingLine -and $Greeting.Trim()) {
+        $greetingLine = if ($FirstName.Trim()) { '{0}, {1},' -f $Greeting.Trim(), $FirstName.Trim() } else { '{0},' -f $Greeting.Trim() }
+    }
+    $paragraphs = New-Object System.Collections.Generic.List[string]
+    foreach ($line in $body) {
+        $sentences = @([regex]::Split($line, '(?<=[.!?])\s+(?=[A-Z"])'))
+        if ($sentences.Count -le 1) {
+            if ($line.Trim()) { [void]$paragraphs.Add($line.Trim()) }
+            continue
+        }
+        foreach ($sentence in $sentences) {
+            $sentence = ([string]$sentence).Trim()
+            if ($sentence) { [void]$paragraphs.Add($sentence) }
+        }
+    }
+    $parts = New-Object System.Collections.Generic.List[string]
+    if ($greetingLine) { [void]$parts.Add($greetingLine) }
+    foreach ($paragraph in $paragraphs) { [void]$parts.Add($paragraph) }
+    if ($closer) { [void]$parts.Add($closer) }
+    return ($parts -join "`n`n").Trim()
+}
+
+function Get-TriageClientNoteSettings {
+    param([string]$Path)
+    $closer = ''
+    if ($Path -and (Test-Path -LiteralPath $Path)) {
+        try {
+            $doc = Get-Content -LiteralPath $Path -Raw -Encoding utf8 | ConvertFrom-Json
+            if ($doc -and $doc.PSObject.Properties['closerName']) { $closer = ([string]$doc.closerName).Trim() }
+        } catch { $closer = '' }
+    }
+    return [pscustomobject]@{ closerName = $closer }
+}
+
+function Get-TriageClientNoteStyle {
+    param([string]$TicketNumber)
+    $styles = @(
+        'Put the greeting on its own line, then the substance, then the closing line.',
+        'Open with the greeting and the first name together, use two short sentences, and make the closing line more than the name alone.',
+        'Mention the company near the start, keep the greeting short, and put the closing line last on its own.'
+    )
+    $n = 0
+    $digits = ([string]$TicketNumber -replace '\D', '')
+    if ($digits) { $n = [int]([int64]$digits % $styles.Count) }
+    return $styles[$n]
+}
+
+function Get-TriageClientBlockKind {
+    param(
+        [string]$Review = '',
+        [string]$Verdict = ''
+    )
+    $text = [string]$Review
+    $label = ([string]$Verdict).Trim()
+    if (-not $label) {
+        foreach ($name in @('False positive', 'True positive', 'Authorized activity', 'Next steps')) {
+            if ($text -match ('(?m)^{0}\s*$' -f [regex]::Escape($name))) { $label = $name; break }
+        }
+    }
+    $uncertain = $text -match '(?i)incomplete|unknown|not enough|waiting on the client|ask the client|please confirm|were you traveling|confirm whether|still unconfirmed|could not confirm|missing evidence|not collected'
+    $needsClient = $text -match '(?i)ask the client|please confirm|were you traveling|confirm whether|using a vpn|\?'
+    if ($label -eq 'True positive') {
+        if ($needsClient) { return 'questions' }
+        return 'none'
+    }
+    if ($label -eq 'Next steps' -or -not $label) {
+        if ($needsClient -or $uncertain) { return 'questions' }
+        return 'none'
+    }
+    if ($label -eq 'False positive' -or $label -eq 'Authorized activity') {
+        if ($uncertain -or $needsClient) { return 'questions' }
+        if ($label -eq 'False positive') { return 'email-false-positive' }
+        return 'email-authorized'
+    }
+    if ($needsClient) { return 'questions' }
+    return 'none'
+}
+
+function New-TriageClientQuestionBrief {
+    param(
+        [string]$Company = '',
+        [string]$Summary = '',
+        [string]$Mailbox = '',
+        [string]$Ticket = '',
+        [string]$Review = '',
+        [string]$Contact = '',
+        [string]$TicketNumber = '',
+        [string]$Greeting = '',
+        [string]$CloserName = ''
+    )
+    if (-not $Contact.Trim()) { $Contact = Get-TriageTicketContact -Ticket $Ticket }
+    $first = Get-TriageClientFirstName -Contact $Contact
+    if (-not $Greeting) { $Greeting = Get-TriageCentralGreeting }
+    $ticketText = [string]$Ticket
+    if ($ticketText.Length -gt 8000) { $ticketText = $ticketText.Substring(0, 8000) }
+    $reviewText = [string]$Review
+    if ($reviewText.Length -gt 4000) { $reviewText = $reviewText.Substring(0, 4000) }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.AppendLine(('Company: {0}' -f $Company.Trim()))
+    [void]$sb.AppendLine(('Ticket summary: {0}' -f $Summary.Trim()))
+    [void]$sb.AppendLine(('Mailbox: {0}' -f $Mailbox.Trim()))
+    [void]$sb.AppendLine(('Contact first name: {0}' -f $first))
+    [void]$sb.AppendLine(('Greeting: {0}' -f $Greeting))
+    [void]$sb.AppendLine(('Closer name: {0}' -f $CloserName.Trim()))
+    [void]$sb.AppendLine(('Shape: {0}' -f (Get-TriageClientNoteStyle -TicketNumber $TicketNumber)))
+    [void]$sb.AppendLine('Ticket text:')
+    [void]$sb.AppendLine($(if ($ticketText.Trim()) { $ticketText.Trim() } else { '(none)' }))
+    [void]$sb.AppendLine('Review:')
+    [void]$sb.AppendLine($(if ($reviewText.Trim()) { $reviewText.Trim() } else { '(none)' }))
+    return $sb.ToString().Trim()
+}
+
+function Get-TriageClientQuestionSystemPrompt {
+    param(
+        [string]$Kind = 'questions',
+        [string]$Greeting = '',
+        [string]$FirstName = '',
+        [string]$CloserName = ''
+    )
+    $who = if ($FirstName.Trim()) { ('Address {0} by that first name only.' -f $FirstName.Trim()) } else { 'No contact first name was supplied. Open with the greeting and no name. Do not invent a name and do not guess one from an email address.' }
+    $close = if ($CloserName.Trim()) { ('Close from {0}. That name is the sign-off. Do not use a username, and do not invent a different name.' -f $CloserName.Trim()) } else { 'No closer name was supplied. Do not add a sign-off and do not invent one.' }
+    $job = if ($Kind -eq 'email-false-positive') {
+        'Write a short email the client could read later. First person, as the technician. Say that you reviewed the activity and marked it as a false positive. Use those words. A few sentences, not a report. Do not ask a question.'
+    }
+    elseif ($Kind -eq 'email-authorized') {
+        'Write a short email the client could read later. First person, as the technician. Say that you reviewed the activity and marked it as authorized activity. Use those words. A few sentences, not a report. Do not ask a question.'
+    }
+    else {
+        'Write a few questions the client can answer. If the ticket does not need the client, reply with exactly: No questions for the client. The questions are the next step. Do not say you will keep working, keep investigating, follow up later, or that more review is still running.'
+    }
+    $shape = if ($Kind -eq 'questions') {
+        'Put the greeting on its own line, then a short note, then each question on its own numbered line, then the closing name on its own line.'
+    }
+    else {
+        'Put the greeting on its own line, then a blank line, then short paragraphs separated by one blank line, then a blank line, then the closing name on its own line.'
+    }
+    return (@'
+{0}
+Use only the company, the ticket summary, the ticket description, the recent notes, and the review. Do not invent travel, tools, times, people, or events that are not in those sources.
+Open with this time-of-day greeting: {1}. {2}
+{3}
+{4} Use real line breaks. Do not use HTML. Do not write a backslash followed by n.
+Voice: professional, friendly, and plain. Vary the greeting form, the sentence order, and the closing line from the shape note. Do not copy one fixed template.
+Do not use internal words: unified audit, Entra, conditional access, token, MFA satisfied, Graph, Keeper, message trace, directory audit, DLP, BEC, or inbox rule.
+'@ -f $job, $Greeting, $who, $close, $shape)
+}
+
+function Test-TriageClientPendingWorkLine {
+    param([string]$Line)
+    return [string]$Line -match '(?i)\b(keep working|keep on working|keep investigating|will follow up|follow up as soon as|as soon as we have more|still working on|continue working)\b'
+}
+
+function Format-TriageClientQuestionList {
+    param(
+        [string]$Text,
+        [string]$CloserName = ''
+    )
+    $closer = ([string]$CloserName).Trim()
+    $blocks = New-Object System.Collections.Generic.List[string]
+    foreach ($block in ([string]$Text -split "`r?`n`r?`n")) {
+        $block = $block.Trim()
+        if (-not $block -or (Test-TriageClientPendingWorkLine $block)) { continue }
+        [void]$blocks.Add($block)
+    }
+    $closerBlock = ''
+    if ($closer -and $blocks.Count -gt 0 -and $blocks[$blocks.Count - 1] -eq $closer) {
+        $closerBlock = $closer
+        $blocks.RemoveAt($blocks.Count - 1)
+    }
+    $head = New-Object System.Collections.Generic.List[string]
+    $questions = New-Object System.Collections.Generic.List[string]
+    $tail = New-Object System.Collections.Generic.List[string]
+    $seenQuestion = $false
+    foreach ($block in $blocks) {
+        $question = [regex]::Replace($block, '^\s*(?:\d+[\.\)]\s*|[-*]\s+)', '')
+        if ($question -match '\?') {
+            $seenQuestion = $true
+            [void]$questions.Add($question.Trim())
+            continue
+        }
+        if (-not $seenQuestion) { [void]$head.Add($block) }
+        else { [void]$tail.Add($block) }
+    }
+    $parts = New-Object System.Collections.Generic.List[string]
+    foreach ($block in $head) { [void]$parts.Add($block) }
+    if ($questions.Count -gt 0) {
+        $numbered = New-Object System.Collections.Generic.List[string]
+        for ($i = 0; $i -lt $questions.Count; $i++) {
+            [void]$numbered.Add(('{0}. {1}' -f ($i + 1), $questions[$i]))
+        }
+        [void]$parts.Add(($numbered -join "`n"))
+    }
+    foreach ($block in $tail) { [void]$parts.Add($block) }
+    if ($closerBlock) { [void]$parts.Add($closerBlock) }
+    return ($parts -join "`n`n").Trim()
+}
+
+function ConvertTo-TriageClientQuestionText {
+    param(
+        [string]$Text,
+        [string]$Kind = 'questions',
+        [string]$Greeting = '',
+        [string]$FirstName = '',
+        [string]$CloserName = ''
+    )
+    if ($Kind -eq 'none') { return 'No questions for the client.' }
+    $raw = ([string]$Text).Trim()
+    if (-not $raw -or $raw -match '(?i)^no questions for the client\.?$') {
+        return 'No questions for the client.'
+    }
+    $banned = @(
+        'unified audit', 'conditional access', 'mfa satisfied', 'message trace', 'directory audit',
+        'inbox rule', 'entra', 'graph', 'keeper', 'token', 'dlp', 'bec'
+    )
+    foreach ($phrase in $banned) {
+        $raw = [regex]::Replace($raw, ('(?i)\b{0}\b' -f [regex]::Escape($phrase)), '')
+    }
+    if ($Greeting) {
+        $raw = [regex]::Replace($raw, '(?i)\bGood (morning|afternoon|evening)\b', $Greeting)
+    }
+    $raw = [regex]::Replace($raw, '[ ]{2,}', ' ')
+    $kept = New-Object System.Collections.Generic.List[string]
+    foreach ($line in ($raw -split "`r?`n")) {
+        $line = $line.Trim()
+        if ($line) { [void]$kept.Add($line) }
+    }
+    $raw = ($kept -join "`r`n").Trim()
+    if (-not $FirstName.Trim() -and $Greeting) {
+        $raw = [regex]::Replace($raw, ('(?im)^{0},\s+[A-Z][a-zA-Z''-]+,' -f [regex]::Escape($Greeting)), ('{0},' -f $Greeting))
+    }
+    if ($FirstName.Trim() -and $Greeting) {
+        $raw = [regex]::Replace($raw, ('(?im)^{0},\s+[A-Z][a-zA-Z''-]+,' -f [regex]::Escape($Greeting)), ('{0}, {1},' -f $Greeting, $FirstName.Trim()))
+    }
+    if ($Greeting -and $raw -notmatch [regex]::Escape($Greeting)) {
+        $open = if ($FirstName.Trim()) { ('{0}, {1},' -f $Greeting, $FirstName.Trim()) } else { ('{0},' -f $Greeting) }
+        $raw = ($open + "`r`n" + $raw).Trim()
+    }
+    elseif ($FirstName.Trim() -and $Greeting -and $raw -notmatch [regex]::Escape($FirstName.Trim())) {
+        $raw = [regex]::Replace($raw, ('(?im)^{0},' -f [regex]::Escape($Greeting)), ('{0}, {1},' -f $Greeting, $FirstName.Trim()), 1)
+    }
+    if ($CloserName.Trim() -and $raw -notmatch [regex]::Escape($CloserName.Trim())) {
+        $raw = ($raw.Trim() + "`r`n" + $CloserName.Trim())
+    }
+    $raw = Format-TriageClientNoteLayout -Text $raw -Greeting $Greeting -FirstName $FirstName -CloserName $CloserName
+    if ($Kind -eq 'email-false-positive' -or $Kind -eq 'email-authorized') {
+        $need = if ($Kind -eq 'email-false-positive') { 'marked it as a false positive' } else { 'marked it as authorized activity' }
+        $other = if ($Kind -eq 'email-false-positive') { 'marked it as authorized activity' } else { 'marked it as a false positive' }
+        if ($raw -notmatch [regex]::Escape($need) -or $raw -match [regex]::Escape($other) -or $raw -notmatch '(?i)reviewed the activity') {
+            return ''
+        }
+        return $raw.Trim()
+    }
+    if (-not $raw -or $raw -match '(?i)^no questions for the client\.?$' -or $raw -notmatch '\?') {
+        return 'No questions for the client.'
+    }
+    return (Format-TriageClientQuestionList -Text $raw -CloserName $CloserName)
+}
+
+function Invoke-TriageClientQuestions {
+    param(
+        [Parameter(Mandatory)][string]$SettingsPath,
+        [string]$ClientNoteSettingsPath = '',
+        [string]$Company = '',
+        [string]$Summary = '',
+        [string]$Mailbox = '',
+        [string]$Ticket = '',
+        [string]$Review = '',
+        [string]$Contact = '',
+        [string]$TicketNumber = '',
+        [string]$Verdict = ''
+    )
+    $kind = Get-TriageClientBlockKind -Review $Review -Verdict $Verdict
+    if ($kind -eq 'none') { return 'No questions for the client.' }
+    if (-not $ClientNoteSettingsPath) {
+        $dir = Split-Path -Parent $SettingsPath
+        if ($dir) { $ClientNoteSettingsPath = Join-Path $dir 'client-note.settings.json' }
+    }
+    $closer = [string](Get-TriageClientNoteSettings -Path $ClientNoteSettingsPath).closerName
+    if (-not $Contact.Trim()) { $Contact = Get-TriageTicketContact -Ticket $Ticket }
+    $first = Get-TriageClientFirstName -Contact $Contact
+    $greeting = Get-TriageCentralGreeting
+    $stored = Read-TriageAiSettingsFile -Path $SettingsPath
+    $provider = [string]$stored.provider
+    $model = [string]$stored.model
+    $key = [string]$stored.apiKey
+    if ($provider -notin @('chatgpt', 'claude', 'hatz') -or -not $key.Trim()) { throw 'The review model is not configured.' }
+    if (-not $model) { $model = Get-TriageAiDefaultModel -Provider $provider }
+    $brief = New-TriageClientQuestionBrief -Company $Company -Summary $Summary -Mailbox $Mailbox -Ticket $Ticket -Review $Review -Contact $Contact -TicketNumber $TicketNumber -Greeting $greeting -CloserName $closer
+    $system = Get-TriageClientQuestionSystemPrompt -Kind $kind -Greeting $greeting -FirstName $first -CloserName $closer
+    $request = Get-TriageAiReviewRequest -Provider $provider -Model $model -ApiKey $key -Brief $brief -SystemPrompt $system -MaxTokens 500
+    $response = Invoke-RestMethod -Method Post -Uri $request.Uri -Headers $request.Headers -Body $request.Body -ContentType 'application/json' -TimeoutSec 120
+    $text = ConvertTo-TriageAiPlainText -Text (ConvertFrom-TriageAiResponse -Response $response -Provider $provider)
+    $ready = ConvertTo-TriageClientQuestionText -Text $text -Kind $kind -Greeting $greeting -FirstName $first -CloserName $closer
+    if (-not $ready) { throw 'The client note was not ready.' }
+    return $ready
+}
+
+Export-ModuleMember -Function Get-TriageFreemailDomains, Get-TriageLayer, Get-TriageHeaderText, ConvertFrom-TriageMessageHeader, Get-TriageClassification, Get-TriageImpersonationMatch, Merge-TriageTraceLegs, ConvertTo-TriageUtc, Get-TriageLocalZoneLabel, ConvertTo-TriagePresentedTime, Get-TriageDnsHost, Test-TriageMxPointsAtEop, Test-TriageConfigFindings, Get-TriageOrcaSummary, Get-TriageBlockTarget, New-TriageActionScript, New-TriageTicketNote, New-TriageClientEmail, Get-TriageCommandToken, Test-TriageConfigModuleInstalled, Update-TriagePackOutputs, Get-TriagePackView, Set-TriageVerdictOverride, Get-TriagePacks, Get-TriageClientNotes, Set-TriageClientNotes, Get-TriagePackFileContent, Invoke-TriageWorkerCommand, ConvertTo-TriageRows, Get-TriageRemediationItems, Invoke-TriageRemediation, Get-TriageAiSettings, Set-TriageAiSettings, New-TriageAiReviewBrief, Get-TriageAiReviewRequest, ConvertFrom-TriageAiResponse, ConvertTo-TriageAiPlainText, Invoke-TriageAiReview, Get-TriageBecRemediations, New-TriageBecReviewBrief, Get-TriageRiverRunGuidance, Invoke-TriageBecReview, Get-TriageBecWindow, ConvertFrom-TriageBecRepull, ConvertFrom-TriageBecRepullLogs, Get-TriageBecFollowUpPlan, Test-TriageConfirmedIncident, ConvertFrom-TriageStoreSuggestions, Add-TriageMemberberryClientNote, Add-TriageMemoryVaultNote, ConvertFrom-TriageLogPlanText, New-TriageLogPlanBrief, Get-TriageLogFolderInventory, Test-TriageLogReportFolder, Invoke-TriageLogPlan, ConvertTo-TriageBecAuditLogs, Invoke-TriagePlannedLogPull, Get-TriageTicketCompany, Get-TriageTicketContact, Get-TriageMemberberrySettings, ConvertTo-TriageMemberberryClientBrief, Find-TriageMemberberryClient, ConvertFrom-TriageMemoryVaultText, New-TriageMemberberryNoteBrief, ConvertFrom-TriageMemberberryNote, Invoke-TriageMemberberryNote, Remove-TriageOperationalNotes, New-TriageClientEmailBody, Compress-TriageAlertLogs, Add-TriageAlertReviewBanner, New-TriageAlertReviewBrief, Get-TriageMemberberryGlobalRecord, ConvertTo-TriageMemberberryExceptionBrief, Get-TriageBecVerdict, Get-TriageEvidenceRules, Get-TriageBecReviewSystemPrompt, Test-TriageCompromiseEvidence, Remove-TriageUngatedCredentialReset, ConvertFrom-TriageAiStreamDelta, New-TriageClientQuestionBrief, Get-TriageClientQuestionSystemPrompt, ConvertTo-TriageClientQuestionText, Invoke-TriageClientQuestions, Get-TriageClientBlockKind, Get-TriageCentralGreeting, Get-TriageClientFirstName, Test-TriageClientNoteNeedsName, Test-TriageClientNoteNeedsBreaks, Get-TriageClientNoteSettings, Get-TriageClientNoteStyle, Get-TriageClientDocumentationRoot, Save-TriageClientIncidentLogs
