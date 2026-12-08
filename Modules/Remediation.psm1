@@ -1650,6 +1650,35 @@ function Invoke-RemediationWorkerCommand {
             return "REMEDIATE_CONNECTORS:$payload"
         }
 
+        if ($Command -match '^REMEDIATE_HUNTER_USERS') {
+            # Multi-account hunter: list enabled users in the tenant over Graph REST (the worker's Graph token).
+            if (-not $GraphAuthenticated) {
+                return 'REMEDIATE_FAILED:Graph authentication not completed. Sign in to Graph for this tenant, then retry.'
+            }
+            if (-not (Get-Command Get-GraphRestBearerToken -ErrorAction SilentlyContinue) -or [string]::IsNullOrWhiteSpace((Get-GraphRestBearerToken))) {
+                return 'REMEDIATE_FAILED:Graph REST bearer token is not set for this tenant.'
+            }
+            try {
+                $hunterUsers = @(Invoke-GraphRestPaged -Uri 'https://graph.microsoft.com/v1.0/users?$select=userPrincipalName,accountEnabled,userType&$top=999')
+                # Invoke-GraphRestPaged returns one ArrayList (comma-protected); flatten it so each user is a row.
+                $hunterUsers = @($hunterUsers | ForEach-Object { $_ })
+            }
+            catch {
+                $msg = $_.Exception.Message
+                if ($_.Exception.InnerException) { $msg = $_.Exception.InnerException.Message }
+                return "REMEDIATE_FAILED:Graph user list failed: $msg"
+            }
+            $hunterUpns = New-Object System.Collections.Generic.List[string]
+            foreach ($hu in $hunterUsers) {
+                if (-not $hu) { continue }
+                $enabled = $hu.accountEnabled
+                if ($null -ne $enabled -and -not [bool]$enabled) { continue }
+                $upn = ([string]$hu.userPrincipalName).Trim()
+                if ($upn -and $upn -match '@') { [void]$hunterUpns.Add($upn) }
+            }
+            $hunterPayload = [ordered]@{ UserCount = $hunterUpns.Count; Users = @($hunterUpns.ToArray()) } | ConvertTo-Json -Compress -Depth 3
+            return "REMEDIATE_HUNTER_USERS:$hunterPayload"
+        }
         if ($Command -match '^REMEDIATE_HUNTER_LISTS') {
             $hunterUser = ''
             if ($Command -match '\|USER:([^|]+)') { $hunterUser = $Matches[1].Trim() }

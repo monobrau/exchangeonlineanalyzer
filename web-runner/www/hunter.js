@@ -63,6 +63,9 @@ function backToQueue() {
   $('ticketCard').hidden = true;
   $('outputCard').hidden = true;
   $('workBar').hidden = true;
+  state.noTicket = false;
+  state.multiRun = null;
+  applyNoTicketLayout();
 }
 
 function asArray(value) {
@@ -993,6 +996,8 @@ async function claimTicket() {
 }
 
 async function loadTicket(ticketId) {
+  state.noTicket = false;
+  state.multiRun = null;
   setStatus('queueStatus', `Loading ticket ${ticketId}…`);
   const data = await api('/api/manage/ticket', {
     method: 'POST',
@@ -1867,6 +1872,16 @@ async function runScan() {
 }
 
 async function reviewAgain() {
+  if (state.multiRun) {
+    $('btnReviewAgain').hidden = true;
+    try {
+      await reviseMultiReview($('reviewRevision').value.trim());
+      setStatus('scanStatus', 'Multi-account review finished.');
+    } finally {
+      $('btnReviewAgain').hidden = false;
+    }
+    return;
+  }
   const mailbox = $('mailbox').value.trim();
   const tenant = selectedTenant();
   if (!state.audit || !state.span || !mailbox) throw new Error('Run the threat check before reviewing again.');
@@ -1924,7 +1939,55 @@ function blastSection() {
   return `DELIVERED BLAST RECIPIENTS\n\n${blocks.join('\n\n')}`;
 }
 
+async function reviseMultiReview(revision) {
+  const prior = ($('review').value || state.review || '').trim();
+  if (!prior) throw new Error('Run the multi-account investigation before revising the review.');
+  const note = String(revision || '').trim() || 'Review the previous report again. Keep the same facts and the same conclusions unless the report itself contradicts them.';
+  const run = state.multiRun || {};
+  const header = [
+    'Multi-account investigation report (no single mailbox).',
+    run.mode ? `Scope: ${run.mode === 'all' ? 'all accounts in the tenant' : `${(run.users || []).length} selected account(s)`}.` : '',
+    run.days ? `Time window: ${run.days} day(s).` : '',
+    run.instructions ? `Investigation instructions: ${String(run.instructions).slice(0, 1500)}` : '',
+  ].filter(Boolean).join('\n');
+  const facts = {
+    mailbox: 'multi-account investigation',
+    ticketNumber: state.ticket ? String(state.ticket.ticketId || '') : '',
+    ticket: header,
+    company: (state.ticket && state.ticket.companyName) || '',
+    revision: note,
+    priorReview: prior,
+  };
+  setStatus('scanStatus', 'Rewriting the multi-account review with Hatz…');
+  const started = await api('/api/triage/bec-review-start', { method: 'POST', body: JSON.stringify(facts) }, 30000);
+  const jobId = started && started.job && started.job.id;
+  if (!jobId) throw new Error('The review did not start.');
+  const began = Date.now();
+  while (Date.now() - began < 360000) {
+    const data = await api(`/api/triage/bec-review-job?id=${encodeURIComponent(jobId)}`, {}, 20000);
+    const job = data.job || {};
+    if (job.done) {
+      if (job.error) throw new Error(job.error);
+      const text = String((job.result && job.result.text) || job.text || '').trim();
+      if (!text) throw new Error('The model returned an empty review.');
+      state.review = text;
+      $('review').value = text;
+      showOutput('review', { keepSetup: true });
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500));
+  }
+  throw new Error('The review timed out.');
+}
 async function reviseReview() {
+  if (state.multiRun) {
+    const multiRevision = $('reviewRevision').value.trim();
+    if (!multiRevision) throw new Error('Write what the next review should change.');
+    await reviseMultiReview(multiRevision);
+    $('reviewRevision').value = '';
+    setStatus('scanStatus', 'Multi-account review revised.');
+    return;
+  }
   const mailbox = $('mailbox').value.trim();
   const revision = $('reviewRevision').value.trim();
   if (!state.audit || !state.span || !mailbox) throw new Error('Run the threat check before revising the review.');
@@ -2618,12 +2681,37 @@ function switchHunterMode() {
   $('btnReturn').hidden = !isSingle;
   if (mode === 'single') {
     $('ticketTitle').textContent = 'Mailbox and status';
-    $('btnStartWithoutTicket').hidden = true;
   } else {
     $('ticketTitle').textContent = 'Multi-account investigation';
-    $('btnStartWithoutTicket').hidden = false;
   }
   syncAccountScope();
+  applyNoTicketLayout();
+}
+
+function isNoTicketInvestigation() {
+  return Boolean(state.noTicket) && !state.ticket;
+}
+
+function applyNoTicketLayout() {
+  // No-ticket investigations hide every control that reads or writes a Manage ticket.
+  const noTicket = isNoTicketInvestigation();
+  const single = $('hunterMode').value === 'single';
+  const setHidden = (id, hidden) => { const el = $(id); if (el) el.hidden = hidden; };
+  setHidden('ticketStatusRow', noTicket);
+  setHidden('autoRepullRow', noTicket);
+  setHidden('btnReturn', noTicket || !single);
+  setHidden('btnTriage', noTicket || !single);
+  setHidden('tabTicket', noTicket);
+  if (noTicket) {
+    setHidden('notesCard', true);
+    setHidden('btnNotes', true);
+  }
+  const modeSelect = $('hunterMode');
+  if (modeSelect && modeSelect.options && modeSelect.options.length) {
+    for (const opt of modeSelect.options) {
+      if (opt.value === 'single') opt.disabled = noTicket;
+    }
+  }
 }
 
 function syncAccountScope() {
@@ -2753,9 +2841,17 @@ async function runMultiAccountInvestigation() {
   }
 
   state.review = data.report || '';
+  state.multiRun = {
+    mode: params.mode,
+    users: params.users,
+    instructions: params.instructions,
+    days: params.days,
+    clientNumber,
+  };
   $('review').value = state.review;
   $('btnReviseReview').hidden = false;
   $('btnNotes').hidden = hasTicket ? false : true;
+  $('btnReviewAgain').hidden = false;
   showOutput('review');
   setStatus('scanStatus', `Multi-account investigation finished. ${data.accountCount || 0} account(s) reviewed.`);
 }
@@ -2826,14 +2922,36 @@ async function runTicketSearch() {
 
 function startWithoutTicket() {
   state.ticket = null;
+  state.noTicket = true;
+  state.multiRun = null;
+  state.review = '';
+  state.audit = null;
+  state.span = null;
+  state.pendingRepull = null;
+  state.thread = [];
   $('ticketCard').hidden = false;
   $('workBar').hidden = false;
+  $('outputCard').hidden = true;
+  $('notesCard').hidden = true;
+  $('review').value = '';
+  $('reviewRevision').value = '';
+  $('btnNotes').hidden = true;
+  $('btnReviseReview').hidden = true;
+  $('btnReviewAgain').hidden = true;
+  $('btnRepull').hidden = true;
+  $('multiProgress').hidden = true;
+  $('multiProgressLog').textContent = '';
+  setStatus('scanStatus', '');
+  $('hunterMode').value = 'multi';
+  $('ticketTitle').textContent = 'Multi-account investigation';
   $('workBarTitle').textContent = 'Multi-account investigation (no ticket)';
+  $('ticketMeta').textContent = 'No ticket. Pick a signed-in tenant below, or add one and sign in to Exchange and Graph.';
   if ($('ticketSetup')) $('ticketSetup').open = true;
   switchHunterMode();
+  refreshTenants().catch(() => {});
 }
 
-$('btnStartWithoutTicket').addEventListener('click', startWithoutTicket);
+$('btnNewInvestigation').addEventListener('click', startWithoutTicket);
 $('hunterMode').addEventListener('change', switchHunterMode);
 $('accountScope').addEventListener('change', syncAccountScope);
 $('investigationType').addEventListener('change', () => {

@@ -62,6 +62,31 @@ function Set-MultiAccountHunterSettings {
     return $current
 }
 
+function ConvertFrom-MultiAccountHunterUserListResponse {
+    [CmdletBinding()]
+    param([string]$Response)
+
+    $text = [string]$Response
+    $idx = $text.IndexOf('REMEDIATE_HUNTER_USERS:')
+    if ($idx -lt 0) { return @() }
+    $json = $text.Substring($idx + 'REMEDIATE_HUNTER_USERS:'.Length).Trim()
+    if (-not $json) { return @() }
+    $doc = $json | ConvertFrom-Json -ErrorAction Stop
+    $users = @()
+    if ($doc -is [System.Array]) { $users = @($doc) }
+    elseif ($doc.PSObject.Properties['Users']) { $users = @($doc.Users) }
+    $seen = @{}
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($u in $users) {
+        $upn = ([string]$u).Trim()
+        if (-not $upn -or $upn -notmatch '@') { continue }
+        $k = $upn.ToLowerInvariant()
+        if ($seen.ContainsKey($k)) { continue }
+        $seen[$k] = $true
+        [void]$out.Add($upn)
+    }
+    return @($out.ToArray())
+}
 function Get-MultiAccountHunterUserList {
     [CmdletBinding()]
     param(
@@ -87,15 +112,39 @@ function Get-MultiAccountHunterUserList {
             $MaxUsers = $settings.MaxAllAccountsLimit
         }
         
-        $cmd = "Get-MgUser -All -Property UserPrincipalName,DisplayName,AccountEnabled -ErrorAction Stop | Where-Object { `$_.AccountEnabled -eq `$true } | Select-Object -ExpandProperty UserPrincipalName"
-        $result = Send-BulkRunnerCommand -Session $Session -ClientNumber $ClientNumber -Command $cmd -TimeoutSeconds 120 -NoWait
-        if (-not $result) { throw 'Failed to retrieve user list from tenant.' }
-        
-        Start-Sleep -Seconds 2
-        $response = Sync-BulkRunnerTenantResponseFromFile -Session $Session -ClientNumber $ClientNumber
-        if (-not $response) { throw 'No response from user list command.' }
-        
-        $lines = @($response -split "`n" | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $_ -match '@' })
+        # The worker only runs known command prefixes, and -NoWait always returns $null.
+        # Ask the remediation handler (re-imported per command) for the enabled users over Graph REST,
+        # then poll the response file for the final answer.
+        $cmd = 'REMEDIATE_HUNTER_USERS'
+        [void](Send-BulkRunnerCommand -Session $Session -ClientNumber $ClientNumber -Command $cmd -TimeoutSeconds 0 -NoWait)
+
+        $timeoutSeconds = 180
+        $deadline = (Get-Date).AddSeconds($timeoutSeconds)
+        $response = $null
+        $done = $false
+        while (-not $done) {
+            $response = Sync-BulkRunnerTenantResponseFromFile -Session $Session -ClientNumber $ClientNumber
+            if ($response -and ($response -match 'REMEDIATE_HUNTER_USERS:' -or $response -match 'REMEDIATE_FAILED:')) {
+                $done = $true
+                break
+            }
+            if ((Get-Date) -ge $deadline) { break }
+            Start-Sleep -Seconds 1
+        }
+
+        if (-not $done) {
+            throw ('Failed to retrieve user list from tenant: the tenant worker did not answer within {0} seconds.' -f $timeoutSeconds)
+        }
+        if ($response -match 'REMEDIATE_FAILED:(.*)$') {
+            $reason = $Matches[1].Trim()
+            if (-not $reason) { $reason = 'unknown worker error' }
+            throw "Failed to retrieve user list from tenant: $reason"
+        }
+
+        $lines = @(ConvertFrom-MultiAccountHunterUserListResponse -Response $response)
+        if ($lines.Count -eq 0) {
+            throw 'Failed to retrieve user list from tenant: Graph returned no enabled users.'
+        }
         if ($MaxUsers -gt 0 -and $lines.Count -gt $MaxUsers) {
             Write-Warning "Tenant has $($lines.Count) users. Limiting to first $MaxUsers (configurable in multi-hunter-settings.json)."
             $lines = @($lines | Select-Object -First $MaxUsers)
@@ -646,4 +695,4 @@ Be concise but thorough. Use plain language suitable for both technical and non-
     }
 }
 
-Export-ModuleMember -Function Get-MultiAccountHunterSettings, Set-MultiAccountHunterSettings, Resolve-MultiAccountHunterLlmConfig, Get-MultiAccountHunterUserList, Invoke-MultiAccountDataPull, ConvertTo-MultiAccountAuditSummary, Export-MultiAccountHunterReport, Search-ConnectWiseManageTickets, Invoke-MultiAccountLlmAnalysis
+Export-ModuleMember -Function Get-MultiAccountHunterSettings, Set-MultiAccountHunterSettings, Resolve-MultiAccountHunterLlmConfig, ConvertFrom-MultiAccountHunterUserListResponse, Get-MultiAccountHunterUserList, Invoke-MultiAccountDataPull, ConvertTo-MultiAccountAuditSummary, Export-MultiAccountHunterReport, Search-ConnectWiseManageTickets, Invoke-MultiAccountLlmAnalysis
