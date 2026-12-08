@@ -231,8 +231,15 @@ function isSocEmail(addr) {
   return /(^|\.)(perchsecurity\.com|connectwise\.com|connectwise\.net|myconnectwise\.net|barracuda\.com|barracudanetworks\.com|barracudamsp\.com|huntress\.io|huntress\.com)$/.test(domain);
 }
 
+// Security tools defang addresses and domains: rod[@]contoso[.]com, rod(at)contoso(dot)com, hxxps://.
+function refangText(text) {
+  return String(text || '')
+    .replace(/\s*[\[\(\{]\s*(?:@|at)\s*[\]\)\}]\s*/gi, '@')
+    .replace(/\s*[\[\(\{]\s*(?:\.|dot)\s*[\]\)\}]\s*/gi, '.');
+}
+
 function emailsIn(text) {
-  const found = String(text || '').match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi) || [];
+  const found = refangText(text).match(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi) || [];
   const seen = new Set();
   const out = [];
   found.forEach((raw) => {
@@ -245,7 +252,7 @@ function emailsIn(text) {
 }
 
 function mailboxesInAlert(text) {
-  const source = String(text || '');
+  const source = refangText(text);
   const seen = new Set();
   const out = [];
   const add = (raw) => {
@@ -255,7 +262,7 @@ function mailboxesInAlert(text) {
     seen.add(addr);
     out.push(addr);
   };
-  const labeled = /(?:identity|user(?:\s*principal\s*name)?|upn|mailbox|affected\s+user|username)\**\s*[:=]\s*\**\s*([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})/gi;
+  const labeled = /(?:identity|user(?:\s*principal\s*name)?(?:\s+account)?|user\s+account|upn|mailbox|affected\s+user|username)\**\s*[:=]\s*[\*"'\s]*([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})/gi;
   let match = labeled.exec(source);
   while (match) {
     add(match[1]);
@@ -1032,13 +1039,20 @@ async function loadTicket(ticketId) {
   state.thread = [];
   state.threadKind = 'discussion';
   renderThread();
-  await loadThread(data.ticketId);
+  try {
+    await loadThread(data.ticketId);
+  } catch (error) {
+    // Ticket notes are optional here. Still fill the mailbox list from the ticket text.
+    setStatus('queueStatus', `Ticket notes could not be loaded (${error.message}).`, 'warn');
+  }
   $('userMatches').innerHTML = '';
   const fromAlert = mailboxesInAlert(alertSourceText());
   const rest = emailsIn(data.ticketContent || '').filter((addr) => !fromAlert.includes(addr));
   const contact = String(data.contactEmail || '').trim().toLowerCase();
   if (contact && !isSocEmail(contact) && !fromAlert.includes(contact) && !rest.includes(contact)) rest.push(contact);
-  const preferred = fromAlert[0] || '';
+  // The first two ticket notes can leave out the affected user. Use the ticket text before giving up.
+  const ticketLabeled = fromAlert.length ? [] : mailboxesInAlert(data.ticketContent || '');
+  const preferred = fromAlert[0] || ticketLabeled[0] || rest.find((addr) => addr !== contact) || '';
   fillMailboxPick([...fromAlert, ...rest].slice(0, 40), preferred);
   $('mailbox').value = preferred;
   $('userSearch').value = preferred || data.contactName || '';
@@ -1555,11 +1569,33 @@ async function requestHunterLogPlan(ticket) {
   return data.result || null;
 }
 
+// The runner answers one request at a time. While another request is busy (a Keeper lookup that
+// takes about 30 seconds, the log plan), a status poll can sit in the queue past its own timeout.
+// That does not mean the job failed, so keep polling until the overall deadline.
+function isTransientPollError(error) {
+  const message = String((error && error.message) || '');
+  return /^Request timed out/i.test(message) || /failed to fetch|networkerror|load failed|network request failed/i.test(message);
+}
+
+async function pollJobStatus(path, pollTimeoutMs = 20000) {
+  try {
+    return { ok: true, data: await api(path, {}, pollTimeoutMs) };
+  } catch (error) {
+    if (!isTransientPollError(error)) throw error;
+    return { ok: false, error };
+  }
+}
+
 async function waitPlannedPull(jobId) {
   const began = Date.now();
   let last = '';
   while (Date.now() - began < 600000) {
-    const data = await api(`/api/triage/planned-pull-job?id=${encodeURIComponent(jobId)}`, {}, 20000);
+    const polled = await pollJobStatus(`/api/triage/planned-pull-job?id=${encodeURIComponent(jobId)}`);
+    if (!polled.ok) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      continue;
+    }
+    const data = polled.data;
     const job = data.job || {};
     if (job.text && job.text !== last) {
       last = job.text;
@@ -1731,7 +1767,12 @@ async function requestReview(mailbox, audit, windowNote, revision) {
   const began = Date.now();
   let last = '';
   while (Date.now() - began < 360000) {
-    const data = await api(`/api/triage/bec-review-job?id=${encodeURIComponent(jobId)}`, {}, 20000);
+    const polled = await pollJobStatus(`/api/triage/bec-review-job?id=${encodeURIComponent(jobId)}`);
+    if (!polled.ok) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      continue;
+    }
+    const data = polled.data;
     const job = data.job || {};
     if (job.text && job.text !== last) {
       last = job.text;
