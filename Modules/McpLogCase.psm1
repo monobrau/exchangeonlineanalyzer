@@ -3,7 +3,7 @@
 function Get-McpLogSettingsPath {
     $fromEnv = [string]$env:MCP_LOG_SETTINGS
     if (-not [string]::IsNullOrWhiteSpace($fromEnv)) { return $fromEnv }
-    return (Join-Path (Split-Path $PSScriptRoot -Parent) 'web-runner\mcp-log.settings.json')
+    return (Join-Path (Join-Path (Split-Path $PSScriptRoot -Parent) 'web-runner') 'mcp-log.settings.json')
 }
 
 function Read-McpLogSettings {
@@ -23,11 +23,22 @@ function Read-McpLogSettings {
 function Get-McpLogCaseName {
     param(
         [string]$Client = '',
-        [string]$Ticket = ''
+        [string]$Ticket = '',
+        [ValidateSet('ticket-word', 'plain')]
+        [string]$Style = 'ticket-word',
+        [datetime]$Timestamp = (Get-Date)
     )
     $safe = ($Client -replace '[\\/:*?"<>|]', ' ').Trim() -replace '\s+', '_'
     $safe = ($safe -replace '[^A-Za-z0-9._-]', '').Trim('_')
     $digits = ($Ticket -replace '\D', '')
+    # Style 'ticket-word' gives Client_Ticket_123 (single-user threat checks).
+    # Style 'plain' gives Client_123, or Client_hunt-<yyyyMMdd-HHmmss> when there is no ticket (multi-account hunts).
+    if ($Style -eq 'plain') {
+        if (-not $safe) { return '' }
+        if ($digits) { return ('{0}_{1}' -f $safe, $digits) }
+        $stamp = if ($Timestamp) { $Timestamp } else { Get-Date }
+        return ('{0}_hunt-{1}' -f $safe, $stamp.ToString('yyyyMMdd-HHmmss'))
+    }
     if ($safe -and $digits) { return ('{0}_Ticket_{1}' -f $safe, $digits) }
     if ($safe) { return $safe }
     if ($digits) { return ('Ticket_{0}' -f $digits) }
@@ -259,7 +270,10 @@ function Send-McpLogDirectory {
         [Parameter(Mandatory)][string]$Folder,
         [string]$Client = '',
         [string]$Ticket = '',
-        $Settings = $null
+        $Settings = $null,
+        [ValidateSet('ticket-word', 'plain')]
+        [string]$CaseStyle = 'ticket-word',
+        [datetime]$Timestamp = (Get-Date)
     )
     if (-not (Test-Path -LiteralPath $Folder)) {
         return [pscustomobject]@{ Case = ''; Copied = $false; Message = '' }
@@ -270,7 +284,7 @@ function Send-McpLogDirectory {
     }
     $digits = @($Ticket -split '[^0-9]+' | Where-Object { $_ } | Select-Object -Unique)
     $first = if ($digits.Count) { [string]$digits[0] } else { '' }
-    $case = Get-McpLogCaseName -Client $Client -Ticket $first
+    $case = Get-McpLogCaseName -Client $Client -Ticket $first -Style $CaseStyle -Timestamp $Timestamp
     if (-not $case) {
         return [pscustomobject]@{ Case = ''; Copied = $false; Message = '' }
     }
@@ -729,4 +743,4 @@ function Get-McpFact {
     return ''
 }
 
-Export-ModuleMember -Function Get-McpLogCaseName, Read-McpLogSettings, Send-McpLogAudit, Send-McpLogDirectory, Get-McpLogReviewNote, Invoke-McpLogTool
+Export-ModuleMember -Function Get-McpLogCaseName, Read-McpLogSettings, Get-McpLogSettingsPath, Send-McpLogAudit, Send-McpLogDirectory, Get-McpLogReviewNote, Invoke-McpLogTool

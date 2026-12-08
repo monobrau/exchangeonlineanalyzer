@@ -347,7 +347,9 @@ function Export-MultiAccountHunterReport {
         [Parameter(Mandatory = $true)]
         [string]$OutputFolder,
         
-        [string]$TicketNumber = ''
+        [string]$TicketNumber = '',
+
+        [string]$Client = ''
     )
 
     if (-not (Test-Path -LiteralPath $OutputFolder)) {
@@ -414,10 +416,144 @@ function Export-MultiAccountHunterReport {
         $findings.ToArray() | Export-Csv -LiteralPath $findingsPath -NoTypeInformation -Encoding UTF8
     }
     
+    $mcpCase = ''
+    $mcpMessage = ''
+    try {
+        $sent = Send-MultiAccountHunterMcpCase -Summary $Summary -Client $Client -TicketNumber $TicketNumber
+        if ($sent) {
+            $mcpMessage = [string]$sent.Message
+            if ($sent.Copied) { $mcpCase = [string]$sent.Case }
+        }
+    }
+    catch {
+        $mcpMessage = 'Log MCP copy failed: ' + $_.Exception.Message
+    }
+
     return [pscustomobject]@{
         SummaryFile  = $summaryPath
         FindingsFile = if ($findings.Count -gt 0) { Join-Path $OutputFolder "${prefix}${timestamp}_Findings.csv" } else { $null }
         FindingCount = $findings.Count
+        McpCase      = $mcpCase
+        McpMessage   = $mcpMessage
+    }
+}
+
+
+function ConvertTo-MultiAccountMcpClientName {
+    param([string]$Client = '')
+    $name = ([string]$Client).Trim()
+    if (-not $name) { return '' }
+    # App registration labels look like 'The Howard Company (guid) (ESR)'. Keep the client name only.
+    $name = $name -replace '\s*\([0-9a-fA-F-]{36}\)\s*(\(ESR\))?\s*$', ''
+    $name = $name -replace '\s*\(ESR\)\s*$', ''
+    if ($name -match '^[0-9a-fA-F-]{36}$') { return '' }
+    return $name.Trim()
+}
+
+function Export-MultiAccountMcpCaseFiles {
+    param(
+        [Parameter(Mandatory = $true)][object]$Summary,
+        [Parameter(Mandatory = $true)][string]$Folder,
+        [string]$TicketNumber = ''
+    )
+    if (-not (Test-Path -LiteralPath $Folder)) { [void](New-Item -Path $Folder -ItemType Directory -Force) }
+    $accounts = @($Summary.Accounts)
+    $written = New-Object System.Collections.Generic.List[string]
+
+    $overview = foreach ($account in $accounts) {
+        [pscustomobject]@{
+            User          = [string]$account.UserPrincipalName
+            Status        = [string]$account.Status
+            Error         = [string]$account.Error
+            Rules         = @($account.Rules).Count
+            Forwards      = @($account.Forwards).Count
+            SignIns       = @($account.SignIns).Count
+            MessageTrace  = @($account.MessageTrace).Count
+            Alerts        = @($account.Alerts).Count
+            OAuth         = @($account.OAuth).Count
+            AuthMethods   = @($account.AuthMethods).Count
+            Ticket        = $TicketNumber
+        }
+    }
+    $path = Join-Path $Folder 'MultiAccountSummary.csv'
+    @($overview) | Export-Csv -LiteralPath $path -NoTypeInformation -Encoding UTF8
+    [void]$written.Add($path)
+
+    $sets = [ordered]@{
+        'SignInLogs.csv'        = 'SignIns'
+        'MessageTrace.csv'      = 'MessageTrace'
+        'SecurityAlerts.csv'    = 'Alerts'
+        'InboxRules.csv'        = 'Rules'
+        'MailboxForwarding.csv' = 'Forwards'
+        'OAuthGrants.csv'       = 'OAuth'
+        'AuthMethods.csv'       = 'AuthMethods'
+    }
+    foreach ($file in @($sets.Keys)) {
+        $prop = $sets[$file]
+        $rows = New-Object System.Collections.Generic.List[object]
+        foreach ($account in $accounts) {
+            if (-not $account.PSObject.Properties[$prop]) { continue }
+            foreach ($row in @($account.$prop)) {
+                if ($null -eq $row) { continue }
+                $flat = [ordered]@{ User = [string]$account.UserPrincipalName }
+                if ($row -is [string] -or $row -is [ValueType]) {
+                    $flat['Value'] = [string]$row
+                }
+                else {
+                    foreach ($p in $row.PSObject.Properties) {
+                        if ($p.Name -eq 'User') { continue }
+                        $v = $p.Value
+                        if ($v -is [System.Array] -or ($v -is [pscustomobject])) {
+                            try { $v = ConvertTo-Json -InputObject $v -Depth 4 -Compress } catch { $v = [string]$v }
+                        }
+                        $flat[$p.Name] = $v
+                    }
+                }
+                [void]$rows.Add([pscustomobject]$flat)
+            }
+        }
+        if ($rows.Count -eq 0) { continue }
+        $out = Join-Path $Folder $file
+        $rows.ToArray() | Export-Csv -LiteralPath $out -NoTypeInformation -Encoding UTF8
+        [void]$written.Add($out)
+    }
+    return @($written.ToArray())
+}
+
+function Send-MultiAccountHunterMcpCase {
+    param(
+        [Parameter(Mandatory = $true)][object]$Summary,
+        [string]$Client = '',
+        [string]$TicketNumber = '',
+        [datetime]$Timestamp = (Get-Date),
+        $Settings = $null
+    )
+    $clientName = ConvertTo-MultiAccountMcpClientName -Client $Client
+    if (-not $clientName) {
+        # No client name (no ticket). Use the accounts' email domain, which the MCP alias file maps to the client.
+        foreach ($account in @($Summary.Accounts)) {
+            $upn = [string]$account.UserPrincipalName
+            if ($upn -match '@([^@\s]+)$' -and $Matches[1] -notmatch '\.onmicrosoft\.com$') { $clientName = $Matches[1].ToLowerInvariant(); break }
+        }
+        if (-not $clientName) {
+            foreach ($account in @($Summary.Accounts)) {
+                $upn = [string]$account.UserPrincipalName
+                if ($upn -match '@([^@\s]+)$') { $clientName = $Matches[1].ToLowerInvariant(); break }
+            }
+        }
+    }
+    if (-not $clientName) {
+        return [pscustomobject]@{ Case = ''; Copied = $false; Message = 'Log MCP case skipped: no client name for this multi-account hunt.' }
+    }
+    $mcpModule = Join-Path $PSScriptRoot 'McpLogCase.psm1'
+    Import-Module $mcpModule -Force
+    $stage = Join-Path ([IO.Path]::GetTempPath()) ('eoa-multi-mcp-' + [guid]::NewGuid().ToString('n'))
+    try {
+        [void](Export-MultiAccountMcpCaseFiles -Summary $Summary -Folder $stage -TicketNumber $TicketNumber)
+        return (Send-McpLogDirectory -Folder $stage -Client $clientName -Ticket $TicketNumber -CaseStyle 'plain' -Timestamp $Timestamp -Settings $Settings)
+    }
+    finally {
+        Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -827,4 +963,4 @@ function Invoke-MultiAccountReportRevision {
     }
 }
 
-Export-ModuleMember -Function Get-MultiAccountHunterSettings, Set-MultiAccountHunterSettings, Resolve-MultiAccountHunterLlmConfig, ConvertFrom-MultiAccountHunterUserListResponse, Get-MultiAccountHunterUserList, Invoke-MultiAccountDataPull, ConvertTo-MultiAccountAuditSummary, Export-MultiAccountHunterReport, Search-ConnectWiseManageTickets, Invoke-MultiAccountLlmAnalysis, Invoke-MultiAccountReportRevision
+Export-ModuleMember -Function Get-MultiAccountHunterSettings, Set-MultiAccountHunterSettings, Resolve-MultiAccountHunterLlmConfig, ConvertFrom-MultiAccountHunterUserListResponse, Get-MultiAccountHunterUserList, Invoke-MultiAccountDataPull, ConvertTo-MultiAccountAuditSummary, Export-MultiAccountHunterReport, Send-MultiAccountHunterMcpCase, Search-ConnectWiseManageTickets, Invoke-MultiAccountLlmAnalysis, Invoke-MultiAccountReportRevision
