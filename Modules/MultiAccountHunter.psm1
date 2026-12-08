@@ -593,20 +593,6 @@ Be concise but thorough. Use plain language suitable for both technical and non-
     try {
         Import-Module (Join-Path $PSScriptRoot 'EmailTriage.psm1') -Force -ErrorAction Stop
         
-        $aiSettingsPath = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'ExchangeOnlineAnalyzer\multi-hunter-ai.json'
-        $dir = Split-Path -Parent $aiSettingsPath
-        if (-not (Test-Path -LiteralPath $dir)) {
-            New-Item -ItemType Directory -Path $dir -Force | Out-Null
-        }
-        
-        $tempSettings = @{
-            provider = $provider
-            model = $model
-            apiKey = $apiKey
-        } | ConvertTo-Json -Compress
-        
-        $tempSettings | Set-Content -LiteralPath $aiSettingsPath -Encoding UTF8
-        
         $request = Get-TriageAiReviewRequest -Provider $provider -Model $model -ApiKey $apiKey -Brief $briefText -SystemPrompt $systemPrompt -MaxTokens 2000
         
         $response = Invoke-RestMethod -Method Post -Uri $request.Uri -Headers $request.Headers -Body $request.Body -ContentType 'application/json' -TimeoutSec 300
