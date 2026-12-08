@@ -115,6 +115,7 @@
     <div class="row">
       <h2 style="margin:0">Security board</h2>
       <button type="button" id="btnRefresh">Refresh</button>
+      <button type="button" id="btnNewInvestigation" title="Open a multi-account or custom investigation without choosing a ticket.">New investigation (no ticket)</button>
       <button type="button" id="btnEnrich">Add alert enrichment</button>
       <span id="queueStatus" class="muted"></span>
     </div>
@@ -177,7 +178,6 @@
   <div class="work">
   <div class="workBar" id="workBar" hidden>
     <button type="button" id="btnBackToQueue">Back to tickets</button>
-    <button type="button" id="btnStartWithoutTicket" hidden>Start investigation without ticket</button>
     <span id="workBarTitle"></span>
   </div>
   <section class="card" id="ticketCard" hidden>
@@ -273,10 +273,10 @@
       <button type="button" id="btnKeeperUse">Use this account</button>
       <button type="button" id="btnKeeperSkip">Sign in without Keeper</button>
     </div>
-    <div class="row">
+    <div class="row" id="autoRepullRow">
       <label><input type="checkbox" id="autoRepull" checked /> Pull a longer window automatically</label>
     </div>
-    <div class="row">
+    <div class="row" id="ticketStatusRow">
       <label>Status
         <select id="ticketStatus"></select>
       </label>
@@ -314,7 +314,7 @@
 
   <section class="card" id="outputCard" hidden>
     <div class="threadTabs" id="outputTabs">
-      <button type="button" class="outputTab active" data-output="ticket">Ticket</button>
+      <button type="button" class="outputTab active" data-output="ticket" id="tabTicket">Ticket</button>
       <button type="button" class="outputTab" data-output="review">Review</button>
       <button type="button" class="outputTab" data-output="client">Client email</button>
       <button type="button" class="outputTab" data-output="internal">Internal note</button>

@@ -502,8 +502,19 @@ function Read-KeeperVaultRecords {
         [string]$StatusPath,
         [int]$MaxAgeMinutes = 30
     )
-    Update-KeeperVaultIndex -IndexPath $IndexPath -StatusPath $StatusPath -MaxAgeMinutes $MaxAgeMinutes
-    if (-not (Test-Path -LiteralPath $IndexPath)) { throw 'keeper-sync-failed' }
+    $refreshError = ''
+    try {
+        Update-KeeperVaultIndex -IndexPath $IndexPath -StatusPath $StatusPath -MaxAgeMinutes $MaxAgeMinutes
+    } catch {
+        # Keeper Commander may need an interactive sign-in. Use the last saved index instead of failing.
+        $refreshError = [string]$_.Exception.Message
+    }
+    if (-not (Test-Path -LiteralPath $IndexPath)) {
+        if ($refreshError) { throw $refreshError }
+        throw 'keeper-sync-failed'
+    }
+    $script:KeeperVaultIndexStale = [bool]$refreshError
+    $script:KeeperVaultIndexRefreshError = $refreshError
     $payload = Get-Content -LiteralPath $IndexPath -Raw -Encoding UTF8 | ConvertFrom-Json
     $rows = @()
     if ($payload -and $payload.PSObject.Properties['records']) { $rows = @($payload.records) }
@@ -634,6 +645,17 @@ function Resolve-KeeperClientLogin {
         $preferred = Get-KeeperPreferredUid -ClientName $ClientName -AliasNames $AliasNames -Records $records -Settings $settings
     }
     $decision = Select-KeeperClientLogin -ClientName $ClientName -AliasNames $AliasNames -Records $records -PreferredUid $preferred -SelectedUid $SelectedUid
+    if ($script:KeeperVaultIndexStale -and $decision -is [System.Collections.IDictionary]) {
+        $savedAt = ''
+        try { $savedAt = (Get-Item -LiteralPath $IndexPath).LastWriteTime.ToString('yyyy-MM-dd HH:mm') } catch { }
+        $staleNote = 'Using the saved Keeper vault index'
+        if ($savedAt) { $staleNote += " from $savedAt" }
+        $staleNote += '. Keeper Commander could not refresh it (it may need to be signed in again).'
+        $decision['stale'] = $true
+        if ([string]$decision['reason']) { $decision['reason'] = ([string]$decision['reason']).TrimEnd() + ' ' + $staleNote }
+        else { $decision['reason'] = $staleNote }
+    }
+
     if ($SelectedUid -or -not $AskHatz -or $decision.status -eq 'selected' -or $decision.status -eq 'unavailable') {
         return $decision
     }
