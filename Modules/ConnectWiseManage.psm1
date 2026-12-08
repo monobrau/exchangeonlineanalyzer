@@ -101,6 +101,9 @@ function Get-ConnectWiseManageCredentialsFromSettings {
     )
 
     if (-not $Settings) {
+        if (-not (Get-Command Get-AppSettings -ErrorAction SilentlyContinue)) {
+            Import-Module (Join-Path $PSScriptRoot 'Settings.psm1') -Force -ErrorAction SilentlyContinue
+        }
         if (Get-Command Get-AppSettings -ErrorAction SilentlyContinue) {
             $Settings = Get-AppSettings
         } else {
@@ -139,7 +142,8 @@ function Get-ConnectWiseManageCredentialsFromSettings {
 }
 
 function Test-ConnectWiseManageCredentialsPartial {
-    param([Parameter(Mandatory = $true)]$Credentials)
+    param($Credentials)
+    if (-not $Credentials) { return $false }
     foreach ($name in @('ApiUrl', 'CompanyId', 'PublicKey', 'PrivateKey', 'ClientId')) {
         if (-not [string]::IsNullOrWhiteSpace($Credentials.$name)) { return $true }
     }
@@ -147,11 +151,24 @@ function Test-ConnectWiseManageCredentialsPartial {
 }
 
 function Test-ConnectWiseManageCredentialsComplete {
-    param([Parameter(Mandatory = $true)]$Credentials)
+    param($Credentials)
+    if (-not $Credentials) { return $false }
     foreach ($name in @('ApiUrl', 'CompanyId', 'PublicKey', 'PrivateKey', 'ClientId')) {
         if ([string]::IsNullOrWhiteSpace($Credentials.$name)) { return $false }
     }
     return $true
+}
+
+function Get-ConnectWiseManageTicketWebUrl {
+    param(
+        [string]$ApiUrl,
+        [string]$TicketId
+    )
+    $id = ([string]$TicketId -replace '\D', '').Trim()
+    $base = ([string]$ApiUrl).Trim().TrimEnd('/')
+    if (-not $id -or -not $base) { return '' }
+    $base = $base -replace '(?i)/apis/3\.0$', ''
+    return ('{0}/services/system_io/Service/fv_sr100_request.rails?service_recid={1}' -f $base, $id)
 }
 
 function Get-ConnectWiseManageApiBaseUri {
@@ -1826,6 +1843,199 @@ function Send-ConnectWiseManageHunterPost {
     }
 }
 
+function Get-ConnectWiseManageCompanyNameKey {
+    param([string]$Name)
+    $text = ([string]$Name).ToLowerInvariant()
+    $text = $text -replace '&', ' and '
+    $text = $text -replace '[^a-z0-9]+', ' '
+    return (($text -replace '\s+', ' ').Trim())
+}
+
+function ConvertTo-ConnectWiseManageApiRows {
+    param($Value)
+    $rows = New-Object System.Collections.Generic.List[object]
+    foreach ($item in @($Value)) {
+        if ($null -eq $item) { continue }
+        if ($item -is [System.Array]) {
+            foreach ($inner in $item) {
+                if ($null -ne $inner) { [void]$rows.Add($inner) }
+            }
+        } else {
+            [void]$rows.Add($item)
+        }
+    }
+    return @($rows.ToArray())
+}
+
+function Add-ConnectWiseManageCompanyAliasName {
+    param(
+        $Names,
+        [string]$Value
+    )
+    $text = ([string]$Value).Trim()
+    if (-not $text) { return }
+    if ($text -match '@') { return }
+    if ($text -match '^\+?[\d\s().-]{7,}$') { return }
+    if (-not $Names.Contains($text)) { [void]$Names.Add($text) }
+    $match = [regex]::Match($text, '(?i)^(?<current>.+?)\s*[\(\[]\s*formerly\s+(?<former>.+?)\s*[\)\]]\s*$')
+    if (-not $match.Success) {
+        $match = [regex]::Match($text, '(?i)^(?<current>.+?)\s+formerly\s+(?<former>.+?)\s*$')
+    }
+    if (-not $match.Success) { return }
+    foreach ($part in @($match.Groups['current'].Value, $match.Groups['former'].Value)) {
+        $partText = ([string]$part).Trim().Trim('(', ')', '[', ']')
+        if ($partText -and -not $Names.Contains($partText)) { [void]$Names.Add($partText) }
+    }
+}
+
+function Get-ConnectWiseManageCompanyRecordNames {
+    param($Company)
+    $names = New-Object System.Collections.Generic.List[string]
+    if (-not $Company) { return @() }
+    Add-ConnectWiseManageCompanyAliasName -Names $names -Value ([string]$Company.name)
+    Add-ConnectWiseManageCompanyAliasName -Names $names -Value ([string]$Company.identifier)
+    foreach ($prop in @($Company.PSObject.Properties)) {
+        if ($prop.Name -notmatch '(?i)former|previously|previous|alias|dba|oldname|aka') { continue }
+        if ($prop.Value -is [string] -or $prop.Value -is [ValueType]) {
+            Add-ConnectWiseManageCompanyAliasName -Names $names -Value ([string]$prop.Value)
+        }
+    }
+    foreach ($field in @($Company.customFields)) {
+        if (-not $field) { continue }
+        $caption = [string]$field.caption
+        if ($caption -notmatch '(?i)\b(former|formerly|previous|previously|alias|dba|aka)\b|old name|also known|doing business') { continue }
+        Add-ConnectWiseManageCompanyAliasName -Names $names -Value ([string]$field.value)
+    }
+    $siteNames = New-Object System.Collections.Generic.List[string]
+    if ($Company.site -and $Company.site.name) { [void]$siteNames.Add([string]$Company.site.name) }
+    foreach ($site in @($Company.sites)) {
+        if ($site -and $site.name) { [void]$siteNames.Add([string]$site.name) }
+    }
+    foreach ($siteName in $siteNames) {
+        if ($siteName -match '(?i)formerly|previous|previously|\balias\b|\bdba\b') {
+            Add-ConnectWiseManageCompanyAliasName -Names $names -Value $siteName
+        }
+    }
+    return @($names.ToArray())
+}
+
+function Select-ConnectWiseManageCompanyNameMatches {
+    param(
+        [string]$CompanyName,
+        [object[]]$Companies = @()
+    )
+    $queryKey = Get-ConnectWiseManageCompanyNameKey $CompanyName
+    if (-not $queryKey -or $queryKey.Length -lt 4) { return @() }
+    $exact = New-Object System.Collections.Generic.List[object]
+    $partial = New-Object System.Collections.Generic.List[object]
+    foreach ($company in @($Companies)) {
+        if (-not $company) { continue }
+        $keys = @(
+            (Get-ConnectWiseManageCompanyNameKey ([string]$company.name)),
+            (Get-ConnectWiseManageCompanyNameKey ([string]$company.identifier))
+        ) | Where-Object { $_ -and $_.Length -ge 4 }
+        $exactHit = $false
+        $partialHit = $false
+        foreach ($key in @($keys)) {
+            if ($key -eq $queryKey) { $exactHit = $true; break }
+            # The ticket text is a prefix of the stored name or identifier, as with
+            # "Contoso Fab" against "Contoso Fabrication, Inc." or "Fabrikamfab" against FabrikamFabricationInc.
+            if ($key.StartsWith($queryKey)) { $partialHit = $true }
+        }
+        if ($exactHit) { [void]$exact.Add($company) }
+        elseif ($partialHit) { [void]$partial.Add($company) }
+    }
+    if ($exact.Count -gt 0) { return @($exact.ToArray()) }
+    if ($partial.Count -eq 1) { return @($partial.ToArray()) }
+    return @()
+}
+
+function Search-ConnectWiseManageCompanies {
+    param(
+        [Parameter(Mandatory = $true)]$Credentials,
+        [Parameter(Mandatory = $true)][string]$CompanyName
+    )
+    $literal = (([string]$CompanyName) -replace '[%_"]', ' ').Trim()
+    if ($literal.Length -gt 80) { $literal = $literal.Substring(0, 80).Trim() }
+    if (-not $literal) { return @() }
+    $cond = [Uri]::EscapeDataString(('deletedFlag=false AND (name like "%{0}%" OR identifier like "%{0}%")' -f $literal))
+    $path = 'company/companies?pageSize=25&fields=id,identifier,name&conditions=' + $cond
+    $raw = Invoke-ConnectWiseManageApi -Credentials $Credentials -Method GET -RelativePath $path
+    return @(ConvertTo-ConnectWiseManageApiRows $raw)
+}
+
+function Get-ConnectWiseManageCompanyDetails {
+    param(
+        [Parameter(Mandatory = $true)]$Credentials,
+        [Parameter(Mandatory = $true)]$Company
+    )
+    $id = [string]$Company.id
+    if (-not $id) { return $Company }
+    $full = Invoke-ConnectWiseManageApi -Credentials $Credentials -Method GET -RelativePath ("company/companies/{0}" -f $id)
+    if (-not $full) { return $Company }
+    $siteRaw = Invoke-ConnectWiseManageApi -Credentials $Credentials -Method GET -RelativePath ("company/companies/{0}/sites?pageSize=50&fields=id,name" -f $id)
+    $sites = @(ConvertTo-ConnectWiseManageApiRows $siteRaw)
+    Add-Member -InputObject $full -NotePropertyName sites -NotePropertyValue $sites -Force
+    return $full
+}
+
+function Get-ConnectWiseManageCompanyAliases {
+    <#
+    Names from the Manage company that can still be the Keeper folder: the current name,
+    the identifier, and a former-name field when Manage actually stores one.
+    #>
+    [CmdletBinding()]
+    param(
+        [string]$CompanyName,
+        [object[]]$Companies,
+        $Credentials,
+        [object]$Settings = $null
+    )
+
+    $query = ([string]$CompanyName).Trim()
+    if (-not $query) { return @() }
+    $matched = @()
+    if ($PSBoundParameters.ContainsKey('Companies')) {
+        $matched = @(Select-ConnectWiseManageCompanyNameMatches -CompanyName $query -Companies $Companies)
+    } else {
+        try {
+            if (-not (Get-Command Get-AppSettings -ErrorAction SilentlyContinue)) {
+                $settingsModule = Join-Path $PSScriptRoot 'Settings.psm1'
+                if (Test-Path -LiteralPath $settingsModule) {
+                    Import-Module $settingsModule -ErrorAction SilentlyContinue -WarningAction SilentlyContinue
+                }
+            }
+            if (-not $Credentials) {
+                $Credentials = Get-ConnectWiseManageCredentialsFromSettings -Settings $Settings
+            }
+            if (-not $Credentials -or -not (Test-ConnectWiseManageCredentialsComplete -Credentials $Credentials)) {
+                $Credentials = Import-ConnectWiseManageCredentialsFromVScan -Quiet
+            }
+            if (-not (Test-ConnectWiseManageCredentialsComplete -Credentials $Credentials)) { return @() }
+            $listed = @(Search-ConnectWiseManageCompanies -Credentials $Credentials -CompanyName $query)
+            $picked = @(Select-ConnectWiseManageCompanyNameMatches -CompanyName $query -Companies $listed)
+            $detailed = New-Object System.Collections.Generic.List[object]
+            foreach ($company in $picked) {
+                [void]$detailed.Add((Get-ConnectWiseManageCompanyDetails -Credentials $Credentials -Company $company))
+            }
+            $matched = @($detailed.ToArray())
+        } catch {
+            return @()
+        }
+    }
+
+    $queryKey = Get-ConnectWiseManageCompanyNameKey $query
+    $aliases = New-Object System.Collections.Generic.List[string]
+    foreach ($company in @($matched)) {
+        foreach ($name in @(Get-ConnectWiseManageCompanyRecordNames -Company $company)) {
+            $key = Get-ConnectWiseManageCompanyNameKey $name
+            if (-not $key -or $key -eq $queryKey) { continue }
+            if (-not $aliases.Contains($name)) { [void]$aliases.Add($name) }
+        }
+    }
+    return @($aliases.ToArray())
+}
+
 Export-ModuleMember -Function `
     Get-VScanMagicManageCredentialsPath, `
     Import-ConnectWiseManageCredentialsFromVScan, `
@@ -1836,6 +2046,7 @@ Export-ModuleMember -Function `
     Invoke-ConnectWiseManageApi, `
     Test-ConnectWiseManageConnection, `
     Get-ConnectWiseManageConfigurationStatus, `
+    Get-ConnectWiseManageTicketWebUrl, `
     Get-ConnectWiseManageServiceTicketText, `
     Get-ConnectWiseManageHunterCatalog, `
     Get-ConnectWiseManageHunterStatusNames, `
@@ -1847,4 +2058,5 @@ Export-ModuleMember -Function `
     Resolve-ConnectWiseManageHunterStatusChange, `
     Resolve-ConnectWiseManageHunterNoteTime, `
     Get-ConnectWiseManageSecurityQueue, `
+    Get-ConnectWiseManageCompanyAliases, `
     Send-ConnectWiseManageHunterPost

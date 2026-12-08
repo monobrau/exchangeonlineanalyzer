@@ -65,7 +65,35 @@ Describe 'Sign-in log source' {
         }
     }
 
-    It 'uses Exchange first and skips Graph when UAL returns rows' {
+    It 'uses Graph first and skips Exchange unified audit when Graph returns rows' {
+        InModuleScope ExportUtils {
+            $script:ualCalls = 0
+            Mock Get-Command {
+                param($Name)
+                if ($Name -eq 'Search-UnifiedAuditLog') { return @{ Name = $Name } }
+                return $null
+            }
+            Mock Add-GraphSignInLogsToReport {
+                param($Report)
+                $Report.SignInLogs = @([pscustomobject]@{ UserPrincipalName = 'graph@contoso.com'; Status = 'Success' })
+                $Report.SignInLogsError = $null
+                $Report.SignInLogsCoverageNote = $null
+                return $true
+            }
+            Mock Add-UnifiedAuditSignInLogsToReport {
+                $script:ualCalls++
+                throw 'Unified audit should not be called when Graph succeeds'
+            }
+
+            $report = @{ SignInLogs = @(); SignInLogsError = $null; SignInLogsCoverageNote = $null }
+            Add-SignInLogsToReport -Report $report -DaysBack 7 -ExchangeAvailable:$true -GraphAvailable:$true
+            $report.SignInLogs.Count | Should -Be 1
+            $report.SignInLogs[0].UserPrincipalName | Should -Be 'graph@contoso.com'
+            $script:ualCalls | Should -Be 0
+        }
+    }
+
+    It 'falls back to Exchange unified audit when Graph returns no rows' {
         InModuleScope ExportUtils {
             $script:graphCalls = 0
             $ualRow = [pscustomobject]@{
@@ -79,56 +107,24 @@ Describe 'Sign-in log source' {
                 if ($Name -eq 'Search-UnifiedAuditLog') { return @{ Name = $Name } }
                 return $null
             }
+            Mock Add-GraphSignInLogsToReport {
+                $script:graphCalls++
+                return $false
+            }
             Mock Add-UnifiedAuditSignInLogsToReport {
                 param($Report)
                 $Report.SignInLogs = @($ualRow)
                 $Report.SignInLogsCoverageNote = 'from-ual'
                 return $true
             }
-            Mock Add-GraphSignInLogsToReport {
-                $script:graphCalls++
-                throw 'Graph should not be called when UAL succeeds'
-            }
 
             $report = @{ SignInLogs = @(); SignInLogsError = $null; SignInLogsCoverageNote = $null }
             Add-SignInLogsToReport -Report $report -DaysBack 7 -ExchangeAvailable:$true -GraphAvailable:$true
             $report.SignInLogs.Count | Should -Be 1
             $report.SignInLogs[0].UserPrincipalName | Should -Be 'pat@contoso.com'
-            $report.SignInLogsCoverageNote | Should -Be 'from-ual'
-            $script:graphCalls | Should -Be 0
-        }
-    }
-
-    It 'falls back to Graph when UAL returns no rows' {
-        InModuleScope ExportUtils {
-            $script:graphCalls = 0
-            Mock Get-Command {
-                param($Name)
-                if ($Name -eq 'Search-UnifiedAuditLog') { return @{ Name = $Name } }
-                return $null
-            }
-            Mock Add-UnifiedAuditSignInLogsToReport {
-                param($Report)
-                $Report.SignInLogs = @()
-                return $false
-            }
-            Mock Add-GraphSignInLogsToReport {
-                param($Report)
-                $script:graphCalls++
-                $Report.SignInLogs = @([pscustomobject]@{ UserPrincipalName = 'graph@contoso.com'; Status = 'Success' })
-                $Report.SignInLogsError = $null
-                $Report.SignInLogsCoverageNote = $null
-                return $true
-            }
-
-            $report = @{ SignInLogs = @(); SignInLogsError = $null; SignInLogsCoverageNote = $null }
-            Add-SignInLogsToReport -Report $report -DaysBack 7 -ExchangeAvailable:$true -GraphAvailable:$true
-            $report.SignInLogs.Count | Should -Be 1
-            $report.SignInLogs[0].UserPrincipalName | Should -Be 'graph@contoso.com'
             $script:graphCalls | Should -Be 1
         }
-    }
-}
+    }}
 
 $settingsPath = Join-Path (Split-Path $PSScriptRoot -Parent) 'Modules\Settings.psm1'
 Import-Module $settingsPath -Force

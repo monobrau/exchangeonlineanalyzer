@@ -12,6 +12,7 @@
     Use -UpdateExisting to add missing application permissions and admin-consent them on the
     current River Run Security Investigator app (or the WCM ClientId for this tenant) without
     rotating the client secret. Create mode still prompts: Update scopes / Replace / Cancel.
+    Use -ReplaceExisting to delete the current app and create a new secret without a console prompt.
     Requires: Application.ReadWrite.All, AppRoleAssignment.ReadWrite.All, Organization.Read.All (admin).
 .PARAMETER SaveToWCM
     Save TenantId, ClientId, ClientSecret to Windows Credential Manager for this tenant.
@@ -23,6 +24,9 @@
 .PARAMETER UpdateExisting
     Patch requiredResourceAccess and grant missing app-role assignments. Does not create a
     new secret or rewrite WCM. After it finishes, run Graph Auth again for a new token.
+.PARAMETER ReplaceExisting
+    Delete the existing River Run Security Investigator app in this tenant, then create a
+    new app and client secret and save them to WCM.
 .EXAMPLE
     .\New-GraphInboxRulesApp.ps1 -SaveToWCM
 .EXAMPLE
@@ -35,7 +39,10 @@ param(
     [switch]$SaveToWCM = $false,
     [string]$TenantId = $null,
     [switch]$UseDeviceCode = $false,
-    [switch]$UpdateExisting = $false
+    [switch]$UpdateExisting = $false,
+    [switch]$ReplaceExisting = $false,
+    [string]$LoginHint = $null,
+    [string]$RecordUid = $null
 )
 
 $ErrorActionPreference = 'Stop'
@@ -60,6 +67,7 @@ $script:graphAppCreateUpdatedExisting = $false
 $script:graphAppCreateRolesGranted = 0
 $script:graphAppCreateRolesAlready = 0
 $script:graphAppCreateRolesFailed = 0
+$script:graphAppCreateReplaced = $false
 
 function Write-GraphAppCreateResultFile {
     try {
@@ -74,6 +82,7 @@ function Write-GraphAppCreateResultFile {
             RolesAlready      = [int]$script:graphAppCreateRolesAlready
             RolesFailed       = [int]$script:graphAppCreateRolesFailed
             ScriptError       = $script:graphAppCreateScriptError
+            Replaced          = [bool]$script:graphAppCreateReplaced
             Timestamp         = (Get-Date).ToString('o')
         } | ConvertTo-Json | Set-Content -Path $resultPath -Encoding UTF8 -Force
     } catch {
@@ -234,8 +243,25 @@ try {
     }
 } catch {}
 
+function Get-GraphKeeperSilentToken {
+    param([string[]]$Scopes, [string]$TenantId, [string]$LoginHint, [string]$RecordUid)
+    Import-Module (Join-Path $projectRoot 'Modules\KeeperClientLogin.psm1') -Force
+    $uid = [string]$RecordUid
+    if (-not $uid) {
+        $indexPath = Join-Path $projectRoot 'web-runner\keeper-vault.index.json'
+        $index = Get-Content -LiteralPath $indexPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        foreach ($row in @($index.records)) {
+            $totpOk = $true
+            if ($row.PSObject.Properties['hasTotp']) { $totpOk = [bool]$row.hasTotp }
+            if ([string]$row.login -eq $LoginHint -and $row.hasPassword -and $totpOk) { $uid = [string]$row.uid; break }
+        }
+    }
+    if (-not $uid) { throw 'Keeper has no authenticator code for this sign-in account.' }
+    return Get-KeeperMicrosoftToken -RecordUid $uid -Login $LoginHint -Scopes $Scopes -TenantId $TenantId
+}
+
 function Connect-GraphWithScopes {
-    param([string[]]$Scopes, [string]$TenantId, [switch]$UseDeviceCode)
+    param([string[]]$Scopes, [string]$TenantId, [string]$LoginHint, [string]$RecordUid, [switch]$UseDeviceCode)
 
     $connectParams = @{
         Scopes       = $Scopes
@@ -245,7 +271,55 @@ function Connect-GraphWithScopes {
     }
     if ($UseDeviceCode) { $connectParams.UseDeviceCode = $true }
     if ($TenantId)      { $connectParams.TenantId = $TenantId }
+    else                { $connectParams.Audience = 'organizations' }
+    if ($LoginHint -and $LoginHint -match '@') {
+        if (-not $UseDeviceCode) {
+            Write-Host 'Signing in with the Keeper account and authenticator code.' -ForegroundColor Cyan
+            $accessToken = Get-GraphKeeperSilentToken -Scopes $Scopes -TenantId $TenantId -LoginHint $LoginHint.Trim() -RecordUid $RecordUid
+            $secure = ConvertTo-SecureString $accessToken -AsPlainText -Force
+            $accessToken = $null
+            Connect-MgGraph -AccessToken $secure -NoWelcome -ErrorAction Stop
+            return
+        }
+    }
 
+    if ($UseDeviceCode -and $env:EOA_GRAPH_APP_DEVICE_FILE -and (Test-Path -LiteralPath $env:EOA_GRAPH_APP_DEVICE_FILE)) {
+        $pending = Get-Content -LiteralPath $env:EOA_GRAPH_APP_DEVICE_FILE -Raw | ConvertFrom-Json
+        $code = [string]$pending.user_code
+        $url = if ($pending.verification_uri) { [string]$pending.verification_uri } else { 'https://login.microsoft.com/device' }
+        Write-Host "To sign in, use a web browser to open the page $url and enter the code $code to authenticate."
+        $interval = 5
+        if ($pending.interval) { $interval = [Math]::Max(5, [int]$pending.interval) }
+        $expires = 900
+        if ($pending.expires_in) { $expires = [int]$pending.expires_in }
+        $audience = if ($pending.audience) { [string]$pending.audience } elseif ($TenantId) { $TenantId } else { 'organizations' }
+        $deadline = (Get-Date).AddSeconds($expires)
+        $accessToken = $null
+        while ((Get-Date) -lt $deadline) {
+            Start-Sleep -Seconds $interval
+            # SkipHttpErrorCheck: authorization_pending (70016) is the normal wait, not a failure to record.
+            $resp = Invoke-WebRequest -Method POST -Uri "https://login.microsoftonline.com/$audience/oauth2/v2.0/token" -ContentType 'application/x-www-form-urlencoded' -Body @{
+                client_id   = '14d82eec-204b-4c2f-b7e8-296a70dab67e'
+                grant_type  = 'urn:ietf:params:oauth:grant-type:device_code'
+                device_code = [string]$pending.device_code
+            } -SkipHttpErrorCheck
+            $errBody = [string]$resp.Content
+            if ($resp.StatusCode -ge 200 -and $resp.StatusCode -lt 300) {
+                $tok = $errBody | ConvertFrom-Json
+                $accessToken = [string]$tok.access_token
+                break
+            }
+            if ($errBody -match 'authorization_pending') { continue }
+            if ($errBody -match 'slow_down') { $interval += 5; continue }
+            if ($errBody -match 'authorization_declined|access_denied') { throw 'Sign-in was declined. Start again from the page.' }
+            if ($errBody -match 'expired_token') { throw 'That sign-in code expired. Start again from the page.' }
+            throw "Device sign-in failed ($($resp.StatusCode)): $errBody"
+        }
+        if ([string]::IsNullOrWhiteSpace($accessToken)) { throw 'Sign-in timed out before the code was entered.' }
+        $secure = ConvertTo-SecureString $accessToken -AsPlainText -Force
+        Connect-MgGraph -AccessToken $secure -NoWelcome -ErrorAction Stop
+        return
+    }
     if ($UseDeviceCode) {
         Write-Host "Connecting (device code) with $($Scopes -join ', ')..." -ForegroundColor Yellow
     } else {
@@ -259,10 +333,10 @@ $maxAttempts = 3
 for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
     try {
         if ($attempt -eq 1) {
-            Connect-GraphWithScopes -Scopes $scopes -TenantId $resolvedTenantId -UseDeviceCode:$UseDeviceCode
+            Connect-GraphWithScopes -Scopes $scopes -TenantId $resolvedTenantId -LoginHint $LoginHint -RecordUid $RecordUid -UseDeviceCode:$UseDeviceCode
         } else {
             Write-Host "`nRetrying with device code (choose the correct account in the browser)..." -ForegroundColor Cyan
-            Connect-GraphWithScopes -Scopes $scopes -TenantId $resolvedTenantId -UseDeviceCode
+            Connect-GraphWithScopes -Scopes $scopes -TenantId $resolvedTenantId -LoginHint $LoginHint -UseDeviceCode
         }
     } catch {
         $detail = [string]$_.Exception.Message
@@ -274,7 +348,7 @@ for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
         if ($_.ErrorDetails -and $_.ErrorDetails.Message -and $detail -notlike "*$($_.ErrorDetails.Message)*") {
             $detail = "$detail $($_.ErrorDetails.Message)"
         }
-        if ($attempt -ge $maxAttempts) { throw "Graph connect failed: $detail" }
+        if ($attempt -ge $maxAttempts -or ($LoginHint -and $LoginHint -match '@')) { throw "Graph connect failed: $detail" }
         Write-Host "Sign-in did not complete: $detail" -ForegroundColor Yellow
         Write-Host "Retrying with a device code. Complete that prompt in the browser." -ForegroundColor Cyan
         continue
@@ -297,6 +371,10 @@ for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
     $script:graphAppCreateTenantDisplayName = $tenantDisplayName
     Write-Host "Connected. Tenant: $tenantDisplayName ($tenantId)" -ForegroundColor Green
 
+    if ($env:EOA_GRAPH_APP_AUTOCONFIRM -eq '1') {
+        Write-Host "Using tenant $tenantDisplayName ($tenantId). No console on this host, so the signed-in tenant is accepted." -ForegroundColor Yellow
+        break
+    }
     Write-Host "`n>>> Is this the correct tenant? Type Y and press Enter (n = sign in to a different tenant): " -ForegroundColor Yellow -NoNewline
     $confirm = Read-Host
     if ($confirm -eq '' -or $confirm -ieq 'y') { break }
@@ -451,33 +529,43 @@ if ($existingApps.Count -gt 0) {
     foreach ($a in $existingApps) {
         Write-Host "  - AppId: $($a.AppId)" -ForegroundColor Gray
     }
-    Write-Host "`nU = update scopes on the existing app (keeps the client secret and WCM entry)" -ForegroundColor Yellow
-    Write-Host "Y = replace (delete and create a new secret — re-export .eoa-creds)" -ForegroundColor Yellow
-    Write-Host "N = cancel" -ForegroundColor Yellow
-    Write-Host "Choice (U/Y/N): " -ForegroundColor Yellow -NoNewline
-    $reply = Read-Host
-    if ($reply -ieq 'u') {
-        Update-ExistingInvestigatorAppRoles -TargetApps $existingApps
-        Write-GraphAppUpdateComplete
-        exit 0
+    $replaceApps = $false
+    if ($ReplaceExisting -or $env:EOA_GRAPH_APP_AUTOCONFIRM -eq '1') {
+        $replaceApps = $true
+        Write-Host "Existing app is already in this tenant. Replacing it so this host gets a new secret." -ForegroundColor Yellow
+    } else {
+        Write-Host "`nU = update scopes on the existing app (keeps the client secret and WCM entry)" -ForegroundColor Yellow
+        Write-Host "Y = replace (delete and create a new secret — re-export .eoa-creds)" -ForegroundColor Yellow
+        Write-Host "N = cancel" -ForegroundColor Yellow
+        Write-Host "Choice (U/Y/N): " -ForegroundColor Yellow -NoNewline
+        $reply = Read-Host
+        if ($reply -ieq 'u') {
+            Update-ExistingInvestigatorAppRoles -TargetApps $existingApps
+            Write-GraphAppUpdateComplete
+            exit 0
+        }
+        if ($reply -ne 'y' -and $reply -ne 'Y') {
+            Write-Host "Cancelled." -ForegroundColor Gray
+            exit 0
+        }
+        $replaceApps = $true
     }
-    if ($reply -ne 'y' -and $reply -ne 'Y') {
-        Write-Host "Cancelled." -ForegroundColor Gray
-        exit 0
-    }
-    foreach ($a in $existingApps) {
-        Write-Host "Deleting app $($a.AppId)..." -ForegroundColor Yellow
-        try {
-            $sps = Get-MgServicePrincipal -Filter "appId eq '$($a.AppId)'" -ErrorAction SilentlyContinue
-            if ($sps) {
-                foreach ($sp in @($sps)) {
-                    Remove-MgServicePrincipal -ServicePrincipalId $sp.Id -ErrorAction SilentlyContinue
+    if ($replaceApps) {
+        $script:graphAppCreateReplaced = $true
+        foreach ($a in $existingApps) {
+            Write-Host "Deleting app $($a.AppId)..." -ForegroundColor Yellow
+            try {
+                $sps = Get-MgServicePrincipal -Filter "appId eq '$($a.AppId)'" -ErrorAction SilentlyContinue
+                if ($sps) {
+                    foreach ($sp in @($sps)) {
+                        Remove-MgServicePrincipal -ServicePrincipalId $sp.Id -ErrorAction SilentlyContinue
+                    }
                 }
+                Remove-MgApplication -ApplicationId $a.Id -ErrorAction Stop
+                Write-Host "  Deleted." -ForegroundColor Green
+            } catch {
+                Write-Warning "  Failed to delete: $($_.Exception.Message)"
             }
-            Remove-MgApplication -ApplicationId $a.Id -ErrorAction Stop
-            Write-Host "  Deleted." -ForegroundColor Green
-        } catch {
-            Write-Warning "  Failed to delete: $($_.Exception.Message)"
         }
     }
 }
@@ -569,6 +657,10 @@ catch {
 finally {
     try { Stop-Transcript -ErrorAction SilentlyContinue | Out-Null } catch { }
     Write-Host ""
-    Write-Host "Press Enter to close this window." -ForegroundColor Yellow
-    try { [void](Read-Host) } catch { }
+    if ($env:EOA_GRAPH_APP_AUTOCONFIRM -eq '1') {
+        Write-Host "Finished." -ForegroundColor Yellow
+    } else {
+        Write-Host "Press Enter to close this window." -ForegroundColor Yellow
+        try { [void](Read-Host) } catch { }
+    }
 }
