@@ -1448,7 +1448,9 @@ $findingsSummary
 
 Per-Account Details:
 "@
+        }
 
+        if (-not $llmAnalysis) {
         foreach ($account in $summary.Accounts) {
             $report += "`n`n--- $($account.UserPrincipalName) ---`n"
             if ($account.Status -ne 'Success') {
@@ -1493,6 +1495,7 @@ Per-Account Details:
             if ($account.OAuth.Count -gt 0) {
                 $report += "OAuth apps: $($account.OAuth.Count)`n"
             }
+        }
         }
 
         $report += "`n`nExported files:`n- Summary: $($export.SummaryFile)`n"
