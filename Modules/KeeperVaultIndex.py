@@ -99,6 +99,33 @@ def record_folder(params, record_uid):
     return ' || '.join(paths)
 
 
+def write_index(params, out_path, status_path):
+    """Write the admin-record index from a signed-in, synced Commander session."""
+    rows = []
+    for record_uid in list(params.record_cache or {}):
+        record = KeeperRecord.load(params, record_uid)
+        if not record or not record.title:
+            continue
+        folder = record_folder(params, record_uid)
+        if not INTEREST.search(record.title) and not INTEREST.search(folder):
+            continue
+        rows.append({
+            'uid': record.record_uid,
+            'title': record.title,
+            'folder': folder,
+            'login': record_login(record),
+            'hasPassword': bool(record_password(record)),
+            'hasTotp': bool(record_totp_url(record)),
+        })
+    rows.sort(key=lambda row: ((row.get('folder') or '').lower(), (row.get('title') or '').lower()))
+    tmp = out_path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8-sig', newline='\n') as handle:
+        json.dump({'records': rows}, handle)
+    os.replace(tmp, out_path)
+    write_status(status_path, True, '', len(rows))
+    return len(rows)
+
+
 def keeper_session():
     params = get_params_from_config(None, False, None)
     params.batch_mode = True
@@ -178,28 +205,7 @@ def main():
             write_status(args.status, False, 'keeper-not-signed-in', 0)
             return 2
 
-        rows = []
-        for record_uid in list(params.record_cache or {}):
-            record = KeeperRecord.load(params, record_uid)
-            if not record or not record.title:
-                continue
-            folder = record_folder(params, record_uid)
-            if not INTEREST.search(record.title) and not INTEREST.search(folder):
-                continue
-            rows.append({
-                'uid': record.record_uid,
-                'title': record.title,
-                'folder': folder,
-                'login': record_login(record),
-                'hasPassword': bool(record_password(record)),
-                'hasTotp': bool(record_totp_url(record)),
-            })
-        rows.sort(key=lambda row: ((row.get('folder') or '').lower(), (row.get('title') or '').lower()))
-        tmp = args.out + '.tmp'
-        with open(tmp, 'w', encoding='utf-8-sig', newline='\n') as handle:
-            json.dump({'records': rows}, handle)
-        os.replace(tmp, args.out)
-        write_status(args.status, True, '', len(rows))
+        write_index(params, args.out, args.status)
         return 0
     except Exception:
         try:
