@@ -47,6 +47,7 @@
     .muted { color: #57606a; font-size: 0.9rem; }
     label { display: inline-flex; align-items: center; gap: 0.35rem; margin-right: 1rem; margin-bottom: 0.35rem; }
     .row { display: flex; flex-wrap: wrap; gap: 0.35rem 1rem; align-items: center; margin-bottom: 0.45rem; }
+    .row[hidden] { display: none !important; }
     input[type="text"], input[type="number"], select, textarea { padding: 0.35rem; }
     input[type="text"] { min-width: 16rem; }
     select { min-width: 12rem; max-width: 100%; }
@@ -262,6 +263,7 @@
       <button type="button" id="btnTenants">Refresh tenants</button>
       <button type="button" id="btnTenantAuto" hidden title="Pick the signed-in tenant whose domains include the mailbox's domain">Match by domain</button>
       <button type="button" id="btnAddTenant" title="Start another tenant and sign in. Tenants already signed in stay signed in.">Connect tenant</button>
+      <button type="button" id="btnSignIn" title="Finds the Keeper login for this ticket's client, adds a tenant if there is none, and opens the sign-in">Sign in with Keeper</button>
       <button type="button" id="btnRemoveTenant" hidden title="Sign this tenant out and stop its worker. Other tenants stay signed in.">Disconnect</button>
       <button type="button" id="btnExoAuth" hidden>Exchange Auth</button>
       <button type="button" id="btnGraphAuth" hidden>Graph Auth</button>
