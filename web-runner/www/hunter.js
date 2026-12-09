@@ -2685,6 +2685,27 @@ function chooseKeeperAccount(data, client) {
   });
 }
 
+function cleanClientName(value) {
+  return String(value || '').replace(/[|\r\n]/g, ' ').trim();
+}
+
+// Keeper is matched by client name. A ticket gives it. With no ticket (multi-account or no-ticket
+// investigations), use the tenant's organization name once it is known, then ask, so the sign-in
+// still gets a Keeper account instead of silently opening without one.
+function keeperClientName() {
+  const fromTicket = state.ticket ? cleanClientName(state.ticket.companyName) : '';
+  if (fromTicket) return fromTicket;
+  const tenant = selectedTenant();
+  const named = tenant ? cleanClientName(tenant.exoOrganizationName || tenant.graphTenantName) : '';
+  if (named) return named;
+  const key = tenant ? String(tenant.clientNumber) : '';
+  state.keeperClientAsked = state.keeperClientAsked || {};
+  if (key && Object.prototype.hasOwnProperty.call(state.keeperClientAsked, key)) return state.keeperClientAsked[key];
+  const typed = cleanClientName(window.prompt('Which client is this for? Its name finds the Keeper login. Leave it blank to sign in without Keeper.', '') || '');
+  if (key) state.keeperClientAsked[key] = typed;
+  return typed;
+}
+
 async function resolveKeeperForHunter(client) {
   const name = String(client || '').replace(/[|\r\n]/g, ' ').trim();
   if (!name) return null;
@@ -2711,7 +2732,10 @@ async function resolveKeeperForHunter(client) {
   if (data.status === 'selected') account = { ...data, client: name };
   else if (data.status === 'choose') account = await chooseKeeperAccount(data, name);
   keeperPage = { client: name, account };
-  if (account) setStatus('authStatus', `${account.source === 'hatz' ? 'Hatz matched the' : 'Using the'} ${keeperLabel(account)}.`);
+  if (account) {
+    const staleNote = data.stale ? ' This comes from the saved Keeper list. Keeper Commander on the server needs a new sign-in, so the password may not fill.' : '';
+    setStatus('authStatus', `${account.source === 'hatz' ? 'Hatz matched the' : 'Using the'} ${keeperLabel(account)}.${staleNote}`);
+  }
   return account;
 }
 
@@ -2739,7 +2763,7 @@ async function autoPickAfterSignIn() {
 async function exchangeAuth() {
   const tenant = selectedTenant();
   if (!tenant) throw new Error('Add a tenant first.');
-  const client = state.ticket ? String(state.ticket.companyName || '').replace(/[|\r\n]/g, ' ').trim() : '';
+  const client = keeperClientName();
   const keeper = await resolveKeeperForHunter(client);
   setStatus('authStatus', keeper ? `Opening Exchange sign-in for ${keeper.title}…` : 'Opening a sign-in window for Exchange…');
   try {
@@ -2769,7 +2793,7 @@ async function graphAuth() {
   const tenant = selectedTenant();
   if (!tenant) throw new Error('Add a tenant first.');
   if (!tenant.exchangeAuthenticated) throw new Error('Run Exchange Auth first.');
-  const client = state.ticket ? String(state.ticket.companyName || '').replace(/[|\r\n]/g, ' ').trim() : '';
+  const client = keeperClientName();
   const keeper = await resolveKeeperForHunter(client);
   setStatus('authStatus', keeper ? `Starting Graph sign-in for ${keeper.title}…` : 'Starting Graph sign-in…');
   try {

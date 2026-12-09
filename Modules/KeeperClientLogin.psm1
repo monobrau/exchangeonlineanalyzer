@@ -360,6 +360,13 @@ function Get-KeeperClientPool {
     )
     $keys = @(Get-KeeperClientMatchKeys -ClientName $ClientName -AliasNames $AliasNames)
     if ($keys.Count -eq 0) { return $null }
+    # Resolving a login scans the whole vault twice (saved choice, then the pick). On a slow host each
+    # scan takes seconds and blocks the single-threaded runner, so reuse the result for the same records.
+    $poolKey = ($keys -join '|')
+    $cached = $script:KeeperPoolCache
+    if ($cached -and $cached.Key -eq $poolKey -and [object]::ReferenceEquals($cached.Records, $Records)) {
+        return $cached.Value
+    }
     $placed = New-Object System.Collections.Generic.List[object]
     foreach ($row in @($Records)) {
         if (-not $row) { continue }
@@ -373,14 +380,19 @@ function Get-KeeperClientPool {
         }
         if ($placement) { $placed.Add($placement) }
     }
-    if ($placed.Count -eq 0) { return $null }
+    if ($placed.Count -eq 0) {
+        $script:KeeperPoolCache = @{ Key = $poolKey; Records = $Records; Value = $null }
+        return $null
+    }
     $top = ($placed | Measure-Object -Property Score -Maximum).Maximum
     $pool = @($placed | Where-Object { $_.Score -eq $top })
     $anchorKeys = @($pool | ForEach-Object { $_.AnchorKey } | Select-Object -Unique)
-    [pscustomobject]@{
+    $result = [pscustomobject]@{
         Pool      = $pool
         FolderTie = ($anchorKeys.Count -gt 1)
     }
+    $script:KeeperPoolCache = @{ Key = $poolKey; Records = $Records; Value = $result }
+    return $result
 }
 
 function Select-KeeperClientLogin {
@@ -476,24 +488,45 @@ function Update-KeeperVaultIndex {
     param(
         [string]$IndexPath,
         [string]$StatusPath,
-        [int]$MaxAgeMinutes = 30
+        [int]$MaxAgeMinutes = 30,
+        # After a failed refresh, skip Keeper Commander for this many minutes. Each failed attempt blocks
+        # the single-threaded runner for 20 s or more, so repeating it on every lookup stalls the hunter.
+        [int]$RetryAfterFailureMinutes = 10,
+        [string]$FailureStampPath = (Join-Path ([System.IO.Path]::GetTempPath()) 'xoa-keeper-refresh-failed.stamp')
     )
     if ((Test-Path -LiteralPath $IndexPath) -and $MaxAgeMinutes -gt 0) {
         $age = (Get-Date) - (Get-Item -LiteralPath $IndexPath).LastWriteTime
         if ($age.TotalMinutes -lt $MaxAgeMinutes) { return }
     }
-    $py = Get-KeeperPython
-    if (-not $py) { throw 'keeper-sync-failed' }
-    $paths = Get-KeeperLoginPaths
-    $outLog = Join-Path ([System.IO.Path]::GetTempPath()) ("keeper-index-" + [guid]::NewGuid().ToString('N') + '.log')
-    $errLog = "$outLog.err"
-    try {
-        & $py.Source -u $paths.Script --out $IndexPath --status $StatusPath 1> $outLog 2> $errLog
-        if ($LASTEXITCODE -eq 2) { throw 'keeper-not-signed-in' }
-        if ($LASTEXITCODE -ne 0) { throw 'keeper-sync-failed' }
-    } finally {
-        Remove-Item -LiteralPath $outLog, $errLog -Force -ErrorAction SilentlyContinue
+    if ($RetryAfterFailureMinutes -gt 0 -and (Test-Path -LiteralPath $FailureStampPath)) {
+        $sinceFailure = (Get-Date) - (Get-Item -LiteralPath $FailureStampPath).LastWriteTime
+        if ($sinceFailure.TotalMinutes -ge 0 -and $sinceFailure.TotalMinutes -lt $RetryAfterFailureMinutes) {
+            $last = ''
+            try { $last = (Get-Content -LiteralPath $FailureStampPath -Raw -ErrorAction Stop).Trim() } catch { $last = '' }
+            if ($last -ne 'keeper-not-signed-in') { $last = 'keeper-sync-failed' }
+            throw $last
+        }
     }
+    $failure = ''
+    try {
+        $py = Get-KeeperPython
+        if (-not $py) { throw 'keeper-sync-failed' }
+        $paths = Get-KeeperLoginPaths
+        $outLog = Join-Path ([System.IO.Path]::GetTempPath()) ("keeper-index-" + [guid]::NewGuid().ToString('N') + '.log')
+        $errLog = "$outLog.err"
+        try {
+            & $py.Source -u $paths.Script --out $IndexPath --status $StatusPath 1> $outLog 2> $errLog
+            if ($LASTEXITCODE -eq 2) { throw 'keeper-not-signed-in' }
+            if ($LASTEXITCODE -ne 0) { throw 'keeper-sync-failed' }
+        } finally {
+            Remove-Item -LiteralPath $outLog, $errLog -Force -ErrorAction SilentlyContinue
+        }
+    } catch {
+        $failure = [string]$_.Exception.Message
+        try { Set-Content -LiteralPath $FailureStampPath -Value $failure -Encoding ascii -Force } catch { }
+        throw
+    }
+    Remove-Item -LiteralPath $FailureStampPath -Force -ErrorAction SilentlyContinue
 }
 
 function Read-KeeperVaultRecords {
