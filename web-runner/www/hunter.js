@@ -17,6 +17,10 @@ const state = {
   manageWrites: [],
   picked: new Set(),
   lastPickId: '',
+  tenantManual: false,
+  tenantMatch: null,
+  domainTried: new Set(),
+  domainFetching: false,
 };
 
 const REMEDIATE_OK = [
@@ -26,7 +30,7 @@ const REMEDIATE_OK = [
   'REMEDIATE_AUTOREPLY:', 'REMEDIATE_ORGFWD:', 'REMEDIATE_JUNK:', 'REMEDIATE_JOURNAL:',
   'REMEDIATE_HOLD:', 'REMEDIATE_ELSEWHERE:', 'REMEDIATE_ROLES:', 'REMEDIATE_INTUNE:',
   'REMEDIATE_APPCREDS:', 'REMEDIATE_FLOWS:', 'REMEDIATE_BEC:', 'REMEDIATE_HUNTER_GRAPH:',
-  'REMEDIATE_HUNTER_LISTS:',
+  'REMEDIATE_HUNTER_LISTS:', 'REMEDIATE_TENANT_DOMAINS:',
 ];
 const REPULL_LOGS = ['trace', 'ual', 'sharing', 'files', 'dlp', 'alerts', 'signins', 'apps'];
 
@@ -148,7 +152,7 @@ function setStatus(id, text, tone) {
 function setBusy(busy) {
   state.busyDepth = Math.max(0, (state.busyDepth || 0) + (busy ? 1 : -1));
   state.busy = state.busyDepth > 0;
-  ['btnRefresh', 'btnScan', 'btnMultiScan', 'btnTriage', 'btnEnrich', 'btnNotes', 'btnReviseReview', 'btnReviseNotes', 'btnPost', 'btnRepull', 'btnReviewAgain', 'btnTenants', 'btnFindUser', 'btnReturn', 'btnSetStatus', 'btnAddTenant', 'btnExoAuth', 'btnGraphAuth'].forEach((id) => {
+  ['btnRefresh', 'btnScan', 'btnMultiScan', 'btnTriage', 'btnEnrich', 'btnNotes', 'btnReviseReview', 'btnReviseNotes', 'btnPost', 'btnRepull', 'btnReviewAgain', 'btnTenants', 'btnFindUser', 'btnReturn', 'btnSetStatus', 'btnAddTenant', 'btnRemoveTenant', 'btnTenantAuto', 'btnExoAuth', 'btnGraphAuth'].forEach((id) => {
     const el = $(id);
     if (el) el.disabled = state.busy;
   });
@@ -345,6 +349,209 @@ function pickTenant(company) {
 function selectedTenant() {
   const id = $('tenantPick').value;
   return state.tenants.find((tenant) => String(tenant.clientNumber) === id) || null;
+}
+
+// Tenant auto-pick: match the mailbox's domain to a signed-in tenant's accepted and verified domains.
+const TENANT_DOMAIN_CACHE = 'xoaHunterTenantDomains';
+const TENANT_DOMAIN_CACHE_MS = 14 * 24 * 3600 * 1000;
+
+function addressDomain(addr) {
+  const text = refangText(addr).trim().toLowerCase();
+  const at = text.lastIndexOf('@');
+  if (at < 0) return '';
+  return text.slice(at + 1).replace(/[^a-z0-9.-]/g, '').replace(/^[.-]+|[.-]+$/g, '');
+}
+
+function cleanDomainList(list) {
+  const out = [];
+  asArray(list).forEach((item) => {
+    const domain = String(item == null ? '' : item).trim().toLowerCase().replace(/^\*\./, '');
+    if (domain && /^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(domain) && !out.includes(domain)) out.push(domain);
+  });
+  return out;
+}
+
+function domainsFromAuthResponse(text) {
+  const match = String(text || '').match(/\|DOMAINS:([^|\r\n]+)/i);
+  return match ? cleanDomainList(match[1].split(',')) : [];
+}
+
+// entries: [{ id, domains }]. The first address whose domain matches decides. An exact domain beats a parent domain.
+function pickTenantByDomain(addresses, entries) {
+  const tried = [];
+  for (const addr of asArray(addresses)) {
+    const domain = addressDomain(addr);
+    if (!domain || tried.includes(domain)) continue;
+    tried.push(domain);
+    const address = refangText(addr).trim().toLowerCase();
+    const exact = asArray(entries).filter((entry) => asArray(entry.domains).includes(domain));
+    const hits = exact.length ? exact : asArray(entries).filter((entry) => asArray(entry.domains).some((d) => domain.endsWith(`.${d}`)));
+    if (hits.length === 1) return { result: 'one', id: String(hits[0].id), domain, address };
+    if (hits.length > 1) return { result: 'many', ids: hits.map((entry) => String(entry.id)), domain, address };
+  }
+  return { result: 'none', domains: tried };
+}
+
+function readDomainCache() {
+  try { return JSON.parse(localStorage.getItem(TENANT_DOMAIN_CACHE) || '{}') || {}; } catch { return {}; }
+}
+
+function writeDomainCache(cache) {
+  try { localStorage.setItem(TENANT_DOMAIN_CACHE, JSON.stringify(cache)); } catch { /* storage blocked; matching still works this page */ }
+}
+
+function tenantKey(tenant) {
+  return String((tenant && (tenant.exoTenantId || tenant.graphTenantId)) || '').toLowerCase();
+}
+
+function rememberTenantDomains(tenant, domains, replace) {
+  const key = tenantKey(tenant);
+  const clean = cleanDomainList(domains);
+  if (!key || !clean.length) return;
+  const cache = readDomainCache();
+  const old = cache[key] && !replace ? asArray(cache[key].domains) : [];
+  cache[key] = { domains: cleanDomainList([...old, ...clean]), at: Date.now() };
+  writeDomainCache(cache);
+}
+
+function knownTenantDomains(tenant) {
+  if (!tenant) return [];
+  const fromAuth = domainsFromAuthResponse(tenant.lastResponse);
+  if (fromAuth.length) rememberTenantDomains(tenant, fromAuth, false);
+  const key = tenantKey(tenant);
+  const row = key ? readDomainCache()[key] : null;
+  const cached = row && Date.now() - Number(row.at || 0) < TENANT_DOMAIN_CACHE_MS ? asArray(row.domains) : [];
+  const orgNames = [tenant.exoOrganizationName, tenant.graphTenantName]
+    .map((name) => String(name || '').trim())
+    .filter((name) => /\.onmicrosoft\.com$/i.test(name));
+  return cleanDomainList([...fromAuth, ...cached, ...orgNames]);
+}
+
+function tenantDomainEntries() {
+  return state.tenants.map((tenant) => ({ id: String(tenant.clientNumber), domains: knownTenantDomains(tenant) }));
+}
+
+// The addresses that decide the tenant: the mailbox being checked (or the multi-account list), then the alert and contact.
+function hunterTargetAddresses() {
+  const out = [];
+  const add = (value) => {
+    const addr = refangText(value).trim().toLowerCase();
+    if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(addr) && !isSocEmail(addr) && !out.includes(addr)) out.push(addr);
+  };
+  const multi = $('hunterMode') && $('hunterMode').value === 'multi';
+  if (multi && $('accountScope') && $('accountScope').value === 'specific' && $('userList')) {
+    String($('userList').value || '').split(/[\s,;]+/).forEach(add);
+  }
+  if ($('mailbox')) add($('mailbox').value);
+  if (out.length) return out;
+  if ($('userSearch')) add($('userSearch').value);
+  const pick = $('mailboxPick');
+  if (pick) [...pick.options].forEach((opt) => add(opt.value));
+  if (state.ticket) add(state.ticket.contactEmail);
+  return out;
+}
+
+async function fetchTenantDomains(tenant) {
+  const final = await sendCommand(tenant.clientNumber, 'REMEDIATE_TENANT_DOMAINS', 'Reading tenant domains', 30);
+  const parsed = parsePayload(final);
+  const domains = cleanDomainList(parsed.data && (parsed.data.Domains || parsed.data.domains));
+  rememberTenantDomains(tenant, domains, true);
+  return domains;
+}
+
+function tenantById(id) {
+  return state.tenants.find((tenant) => String(tenant.clientNumber) === String(id)) || null;
+}
+
+async function autoPickTenant(options = {}) {
+  const pick = $('tenantPick');
+  if (!state.tenants.length) {
+    setStatus('tenantMatch', '');
+    return null;
+  }
+  if (state.tenantManual && !options.force) return null;
+  const addresses = hunterTargetAddresses();
+  if (!addresses.length) {
+    setStatus('tenantMatch', 'No mailbox address yet, so no tenant was matched by domain.');
+    return null;
+  }
+  let result = pickTenantByDomain(addresses, tenantDomainEntries());
+  if (result.result === 'none' && options.fetch && !state.domainFetching) {
+    // Ask each signed-in worker for its domains once per page load. One worker command at a time.
+    const todo = state.tenants.filter((tenant) => {
+      const tag = `${tenant.clientNumber}|${tenantKey(tenant)}`;
+      return !state.domainTried.has(tag) && tenant.workerAlive !== false && !tenant.reportInProgress
+        && (tenant.exchangeAuthenticated || tenant.graphAuthenticated);
+    });
+    if (todo.length) {
+      state.domainFetching = true;
+      setBusy(true);
+      try {
+        for (const tenant of todo) {
+          state.domainTried.add(`${tenant.clientNumber}|${tenantKey(tenant)}`);
+          setStatus('tenantMatch', `Reading domains for ${tenantName(tenant)}…`);
+          try { await fetchTenantDomains(tenant); } catch { /* manual pick still works */ }
+        }
+      } finally {
+        state.domainFetching = false;
+        setBusy(false);
+      }
+      renderTenantOptions();
+      result = pickTenantByDomain(addresses, tenantDomainEntries());
+    }
+  }
+  state.tenantMatch = result;
+  if (state.tenantManual && !options.force) return result;
+  if (result.result === 'one') {
+    pick.value = result.id;
+    syncTenantAuth();
+    const tenant = selectedTenant();
+    setStatus('tenantMatch', `Auto-picked ${tenant ? tenantName(tenant) : 'a tenant'}: ${result.domain} (from ${result.address}) is one of its domains.`);
+  } else if (result.result === 'many') {
+    const names = result.ids.map((id) => tenantById(id)).filter(Boolean).map(tenantName).join(', ');
+    setStatus('tenantMatch', `${result.domain} is a domain in more than one signed-in tenant (${names}). Pick the tenant by hand.`, 'warn');
+  } else {
+    const current = selectedTenant();
+    const which = result.domains.length ? result.domains.join(', ') : 'that domain';
+    const tail = current
+      ? ` ${tenantName(current)} is still selected. Pick another tenant, or use Connect tenant and sign in.`
+      : ' Use Connect tenant and sign in.';
+    setStatus('tenantMatch', `No signed-in tenant has ${which}.${tail}`, 'warn');
+  }
+  return result;
+}
+
+function tenantOptionLabel(tenant) {
+  const auth = `${tenant.graphAuthenticated ? 'Graph' : 'no Graph'}, ${tenant.exchangeAuthenticated ? 'Exchange' : 'no Exchange'}`;
+  const domains = knownTenantDomains(tenant);
+  const shown = domains.find((d) => !/\.onmicrosoft\.com$/.test(d)) || domains[0] || '';
+  return `${tenantName(tenant)}${shown && shown !== String(tenantName(tenant)).toLowerCase() ? ` — ${shown}` : ''} (${auth})`;
+}
+
+function renderTenantOptions() {
+  const pick = $('tenantPick');
+  const previous = pick.value;
+  if (!state.tenants.length) {
+    pick.innerHTML = '<option value="">No tenant yet</option>';
+    return;
+  }
+  pick.innerHTML = state.tenants.map((tenant) => `<option value="${escapeHtml(tenant.clientNumber)}">${escapeHtml(tenantOptionLabel(tenant))}</option>`).join('');
+  if (previous && [...pick.options].some((opt) => opt.value === previous)) pick.value = previous;
+}
+
+async function disconnectTenant() {
+  const tenant = selectedTenant();
+  if (!tenant) throw new Error('Pick the tenant to disconnect.');
+  const name = tenantName(tenant);
+  const busyNote = tenant.reportInProgress ? '\n\nThis tenant is still running a report in XOA. Disconnecting stops it.' : '';
+  const ok = window.confirm(`Disconnect ${name}?\n\nThis signs the tenant out and stops its worker, in XOA too. Other tenants stay signed in.${busyNote}`);
+  if (!ok) return;
+  setStatus('authStatus', `Disconnecting ${name}…`);
+  await api(`/api/tenants/${tenant.clientNumber}`, { method: 'DELETE' }, 60000);
+  state.tenantManual = false;
+  $('tenantPick').value = '';
+  await refreshTenants();
+  setStatus('authStatus', `Disconnected ${name}.`);
 }
 
 function showTicketAssignment(statusName, ownerMode) {
@@ -934,27 +1141,28 @@ async function refreshTenants() {
   state.tenants = asArray(data && data.tenants);
   const pick = $('tenantPick');
   const previous = pick.value;
+  renderTenantOptions();
   if (!state.tenants.length) {
-    pick.innerHTML = '<option value="">No tenant yet</option>';
+    setStatus('tenantMatch', '');
     syncTenantAuth();
     return;
   }
-  pick.innerHTML = state.tenants.map((tenant) => {
-    const auth = `${tenant.graphAuthenticated ? 'Graph' : 'no Graph'}, ${tenant.exchangeAuthenticated ? 'Exchange' : 'no Exchange'}`;
-    return `<option value="${escapeHtml(tenant.clientNumber)}">${escapeHtml(tenantName(tenant))} (${escapeHtml(auth)})</option>`;
-  }).join('');
-  const company = state.ticket && state.ticket.companyName;
-  const matched = pickTenant(company);
-  if (previous && [...pick.options].some((opt) => opt.value === previous)) pick.value = previous;
-  else if (matched) pick.value = matched;
+  const kept = previous && [...pick.options].some((opt) => opt.value === previous);
+  if (!kept) {
+    const matched = pickTenant(state.ticket && state.ticket.companyName);
+    if (matched) pick.value = matched;
+  }
   syncTenantAuth();
+  // Domain match beats the company-name guess unless the tenant was picked by hand.
+  await autoPickTenant({ fetch: false });
 }
 
 function syncTenantAuth() {
   const empty = state.tenants.length === 0;
   if ($('tenantEmpty')) $('tenantEmpty').hidden = !empty;
-  if ($('btnAddTenant')) $('btnAddTenant').hidden = !empty;
   const tenant = selectedTenant();
+  if ($('btnRemoveTenant')) $('btnRemoveTenant').hidden = !tenant;
+  if ($('btnTenantAuto')) $('btnTenantAuto').hidden = empty;
   if ($('btnExoAuth')) $('btnExoAuth').hidden = !(tenant && !tenant.exchangeAuthenticated);
   if ($('btnGraphAuth')) $('btnGraphAuth').hidden = !(tenant && tenant.exchangeAuthenticated && !tenant.graphAuthenticated);
 }
@@ -1060,7 +1268,9 @@ async function loadTicket(ticketId) {
   const canEmail = Boolean((data.emailContact && data.contactEmail) || (data.emailCc && data.automaticEmailCc));
   $('includeRecipients').checked = canEmail;
   $('recipientList').textContent = recipientLine(data);
+  state.tenantManual = false;
   await refreshTenants();
+  autoPickTenant({ fetch: true }).catch(() => {});
   renderTickets();
   setStatus('queueStatus', `Loaded ticket #${data.ticketId}.`);
   await claimTicket();
@@ -2283,6 +2493,7 @@ function useMailbox(upn) {
   const pick = $('mailboxPick');
   pick.value = [...pick.options].some((opt) => opt.value === value) ? value : '';
   setStatus('userStatus', `Mailbox to check: ${value}`);
+  autoPickTenant({ fetch: true }).catch(() => {});
 }
 
 function renderUserMatches(users) {
@@ -2353,10 +2564,13 @@ async function addTenant() {
   setStatus('authStatus', 'Starting a tenant…');
   await ensureSession();
   const created = await api('/api/tenants', { method: 'POST' });
+  // Keep the new tenant selected while it signs in. Auto-pick resumes after sign-in.
+  state.tenantManual = true;
   await refreshTenants();
   if (created && created.clientNumber) $('tenantPick').value = String(created.clientNumber);
   syncTenantAuth();
-  setStatus('authStatus', 'Tenant added. Run Exchange Auth, then Graph Auth. Sign-in opens on this PC.');
+  setStatus('tenantMatch', '');
+  setStatus('authStatus', 'Tenant added. Run Exchange Auth, then Graph Auth. Other tenants stay signed in.');
 }
 
 async function waitForWorkerReady(clientNumber) {
@@ -2514,6 +2728,14 @@ async function rememberKeeper(account) {
   }
 }
 
+// After a sign-in, check the new tenant's domains against the mailbox. Stay on it when nothing else matches.
+async function autoPickAfterSignIn() {
+  state.tenantManual = false;
+  const signedIn = selectedTenant();
+  if (signedIn) state.domainTried.delete(`${signedIn.clientNumber}|${tenantKey(signedIn)}`);
+  await autoPickTenant({ fetch: true }).catch(() => {});
+}
+
 async function exchangeAuth() {
   const tenant = selectedTenant();
   if (!tenant) throw new Error('Add a tenant first.');
@@ -2532,6 +2754,7 @@ async function exchangeAuth() {
     await runAuthCommand(tenant.clientNumber, `EXCHANGE_AUTH${keeperSuffix(keeper)}`, 'EXCHANGE_AUTH_SUCCESS', 'EXCHANGE_AUTH_FAILED', 'Exchange sign-in');
     const saved = keeper ? await rememberKeeper(keeper) : '';
     await refreshTenants();
+    await autoPickAfterSignIn();
     setStatus('authStatus', saved
       ? `Exchange sign-in finished. The Keeper account was not saved (${saved}). Run Graph Auth next.`
       : 'Exchange sign-in finished. Run Graph Auth next.');
@@ -2565,6 +2788,7 @@ async function graphAuth() {
     await runAuthCommand(tenant.clientNumber, command, 'GRAPH_AUTH_SUCCESS', 'GRAPH_AUTH_FAILED', 'Graph sign-in');
     const saved = keeper ? await rememberKeeper(keeper) : '';
     await refreshTenants();
+    await autoPickAfterSignIn();
     setStatus('authStatus', saved
       ? `Graph sign-in finished. The Keeper account was not saved (${saved}). This tenant can run a threat check.`
       : 'Graph sign-in finished. This tenant can run a threat check.');
@@ -2645,7 +2869,28 @@ $('btnFindUser').addEventListener('click', () => {
   findUser().catch((e) => setStatus('userStatus', e.message, 'bad')).finally(() => setBusy(false));
 });
 $('btnTenants').addEventListener('click', () => refreshTenants().catch((e) => setStatus('authStatus', e.message, 'bad')));
-$('tenantPick').addEventListener('change', syncTenantAuth);
+$('tenantPick').addEventListener('change', () => {
+  state.tenantManual = true;
+  syncTenantAuth();
+  const tenant = selectedTenant();
+  const match = state.tenantMatch;
+  let note = tenant ? `Picked by hand: ${tenantName(tenant)}. Match by domain switches back to auto-pick.` : '';
+  if (tenant && match && match.result === 'one' && match.id !== String(tenant.clientNumber)) {
+    note = `Picked by hand: ${tenantName(tenant)}. ${match.domain} belongs to a different signed-in tenant.`;
+  }
+  setStatus('tenantMatch', note, note.includes('different') ? 'warn' : '');
+});
+$('btnTenantAuto').addEventListener('click', () => {
+  state.tenantManual = false;
+  state.domainTried.clear();
+  autoPickTenant({ fetch: true, force: true }).catch((e) => setStatus('tenantMatch', e.message, 'bad'));
+});
+$('btnRemoveTenant').addEventListener('click', () => {
+  setBusy(true);
+  disconnectTenant().catch((e) => setStatus('authStatus', e.message, 'bad')).finally(() => setBusy(false));
+});
+$('mailbox').addEventListener('change', () => { autoPickTenant({ fetch: true }).catch(() => {}); });
+$('userList').addEventListener('change', () => { autoPickTenant({ fetch: true }).catch(() => {}); });
 $('btnAddTenant').addEventListener('click', () => {
   setBusy(true);
   addTenant().catch((e) => setStatus('authStatus', e.message, 'bad')).finally(() => setBusy(false));
@@ -2664,6 +2909,7 @@ $('btnReturn').addEventListener('click', () => {
 });
 $('mailboxPick').addEventListener('change', () => {
   if ($('mailboxPick').value) $('mailbox').value = $('mailboxPick').value;
+  autoPickTenant({ fetch: true }).catch(() => {});
 });
 $('timePick').addEventListener('change', syncHours);
 $('ticketStatus').addEventListener('change', syncCloseTime);
@@ -2977,7 +3223,8 @@ function startWithoutTicket() {
   $('ticketMeta').textContent = 'No ticket. Pick a signed-in tenant below, or add one and sign in to Exchange and Graph.';
   if ($('ticketSetup')) $('ticketSetup').open = true;
   switchHunterMode();
-  refreshTenants().catch(() => {});
+  state.tenantManual = false;
+  refreshTenants().then(() => autoPickTenant({ fetch: true })).catch(() => {});
 }
 
 $('btnNewInvestigation').addEventListener('click', startWithoutTicket);
