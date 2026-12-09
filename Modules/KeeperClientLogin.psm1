@@ -484,6 +484,28 @@ function Get-KeeperPython {
     return $null
 }
 
+# True while the hunter's Reconnect Keeper vault sign-in is running. Commander rotates its saved
+# session on each login, so a second Commander process during the sign-in could undo it.
+function Test-KeeperSigninBusy {
+    param([string]$StatePath = '')
+    if (-not $StatePath) {
+        $root = [string]$env:XOA_KEEPER_SIGNIN_DIR
+        if (-not $root) { $root = Join-Path ([System.IO.Path]::GetTempPath()) 'xoa-keeper-signin' }
+        $StatePath = Join-Path $root 'state.json'
+    }
+    if (-not (Test-Path -LiteralPath $StatePath)) { return $false }
+    try {
+        $state = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json -ErrorAction Stop
+    } catch { return $false }
+    if (@('done', 'error', 'cancelled') -contains [string]$state.step) { return $false }
+    $age = (Get-Date) - (Get-Item -LiteralPath $StatePath).LastWriteTime
+    if ($age.TotalMinutes -ge 30) { return $false }
+    $id = 0
+    [void][int]::TryParse([string]$state.pid, [ref]$id)
+    if ($id -le 0) { return ($age.TotalSeconds -lt 60) }
+    return [bool](Get-Process -Id $id -ErrorAction SilentlyContinue)
+}
+
 function Update-KeeperVaultIndex {
     param(
         [string]$IndexPath,
@@ -507,6 +529,7 @@ function Update-KeeperVaultIndex {
             throw $last
         }
     }
+    if (Test-KeeperSigninBusy) { throw 'keeper-signin-in-progress' }
     $failure = ''
     try {
         $py = Get-KeeperPython
@@ -646,6 +669,12 @@ function Resolve-KeeperClientLogin {
         [scriptblock]$HatzRequest,
         [switch]$AskHatz
     )
+    # The hunter's Reconnect Keeper vault button rides this route (POST /api/keeper/login) so it works
+    # without a web runner restart. The request JSON travels in the ticket field.
+    if ($ClientName -eq '::keeper-vault-signin') {
+        Import-Module (Join-Path $PSScriptRoot 'KeeperVaultSignin.psm1') -Force
+        return Invoke-KeeperVaultSigninRequest -RequestJson $TicketText
+    }
     $paths = Get-KeeperLoginPaths
     if (-not $IndexPath) { $IndexPath = $paths.Index }
     if (-not $StatusPath) { $StatusPath = $paths.Status }
@@ -656,7 +685,7 @@ function Resolve-KeeperClientLogin {
         $code = [string]$_.Exception.Message
         $reason = 'Keeper vault could not be read. The sign-in window will open without a saved account.'
         if ($code -eq 'keeper-not-signed-in') {
-            $reason = 'Keeper Commander is not signed in on this PC. The sign-in window will open without a saved account.'
+            $reason = 'Keeper Commander is not signed in on this PC. Click Reconnect Keeper vault to sign it back in. The sign-in window will open without a saved account.'
         }
         return New-KeeperLoginDecision -Status 'unavailable' -Reason $reason
     }
@@ -683,7 +712,7 @@ function Resolve-KeeperClientLogin {
         try { $savedAt = (Get-Item -LiteralPath $IndexPath).LastWriteTime.ToString('yyyy-MM-dd HH:mm') } catch { }
         $staleNote = 'Using the saved Keeper vault index'
         if ($savedAt) { $staleNote += " from $savedAt" }
-        $staleNote += '. Keeper Commander could not refresh it (it may need to be signed in again).'
+        $staleNote += '. Keeper Commander could not refresh it. Click Reconnect Keeper vault to sign it back in.'
         $decision['stale'] = $true
         if ([string]$decision['reason']) { $decision['reason'] = ([string]$decision['reason']).TrimEnd() + ' ' + $staleNote }
         else { $decision['reason'] = $staleNote }
@@ -871,6 +900,7 @@ function Get-KeeperRecordPasswords {
     }
     $wanted = @($RecordUids | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ -and $allowed.ContainsKey($_) } | Select-Object -Unique)
     if ($wanted.Count -eq 0) { return @() }
+    if (Test-KeeperSigninBusy) { throw 'Keeper vault could not be read.' }
     $listFile = Join-Path ([System.IO.Path]::GetTempPath()) ("keeper-uids-" + [guid]::NewGuid().ToString('N') + '.txt')
     $py = Get-KeeperPython
     if (-not $py) { throw 'Keeper vault could not be read.' }
@@ -890,6 +920,7 @@ function Get-KeeperSigninMaterial {
     $paths = Get-KeeperLoginPaths
     $uid = $RecordUid.Trim()
     if (-not $uid) { throw 'Keeper vault could not be read.' }
+    if (Test-KeeperSigninBusy) { throw 'Keeper vault could not be read.' }
     $listFile = Join-Path ([System.IO.Path]::GetTempPath()) ("keeper-uids-" + [guid]::NewGuid().ToString('N') + '.txt')
     $py = Get-KeeperPython
     if (-not $py) { throw 'Keeper vault could not be read.' }

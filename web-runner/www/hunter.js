@@ -3425,3 +3425,176 @@ async function refreshReviewCount() {
 
 refreshReviewCount().catch(() => {});
 setInterval(() => { refreshReviewCount().catch(() => {}); }, 30000);
+
+// ---- Keeper vault reconnect (Keeper Commander SSO on the server) ----
+// Separate from the Microsoft 365 "Sign in with Keeper" button. The server runs the Commander login in
+// the background; this page polls its state and sends answers. It rides POST /api/keeper/login with a
+// reserved client name, so it works without a web runner restart.
+const KEEPER_VAULT_CLIENT = '::keeper-vault-signin';
+const keeperVault = { nonce: '', step: 'idle', optionsKey: '', timer: null, shown: false };
+
+function keeperVaultCall(request, timeoutMs = 15000) {
+  return api('/api/keeper/login', {
+    method: 'POST',
+    body: JSON.stringify({ client: KEEPER_VAULT_CLIENT, ticket: JSON.stringify(request) }),
+  }, timeoutMs);
+}
+
+function keeperVaultWhen(iso) {
+  const when = iso ? new Date(iso) : null;
+  if (!when || Number.isNaN(when.getTime())) return '';
+  return when.toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+}
+
+function keeperVaultSummary(vault) {
+  const info = vault || {};
+  const when = keeperVaultWhen(info.savedAtUtc);
+  const count = Number(info.count || 0);
+  const list = when ? `Keeper list from ${when}${count ? ` (${count} admin records)` : ''}.` : 'No Keeper list saved yet.';
+  if (info.refreshFailed) {
+    return { text: `${list} Keeper Commander on the server is signed out, so the list is not refreshing and passwords may not fill.`, tone: 'warn' };
+  }
+  return { text: list, tone: '' };
+}
+
+function keeperVaultShowInput(label, kind) {
+  $('keeperVaultInputRow').hidden = !label;
+  $('keeperVaultInputLabel').textContent = label || '';
+  $('keeperVaultInputRow').dataset.kind = kind || '';
+}
+
+function renderKeeperVault(view) {
+  const data = view || {};
+  const step = String(data.step || 'idle');
+  const changed = step !== keeperVault.step;
+  if (data.nonce) keeperVault.nonce = data.nonce;
+  keeperVault.step = step;
+  const summary = keeperVaultSummary(data.vault);
+  setStatus('keeperVaultStatus', data.active ? 'Keeper vault sign-in in progress.' : summary.text, data.active ? '' : summary.tone);
+  $('btnKeeperVault').disabled = Boolean(data.active);
+  if (data.active) keeperVault.shown = true;
+  $('keeperVaultPanel').hidden = !keeperVault.shown;
+  if (!keeperVault.shown) return;
+
+  const final = ['done', 'error', 'cancelled', 'idle'].includes(step);
+  const note = data.note ? ` ${data.note}` : '';
+  const tone = step === 'error' || step === 'cancelled' ? 'bad' : (data.note && /not accept|does not look/i.test(data.note) ? 'warn' : '');
+  let message = `${data.message || ''}${note}`.trim();
+  if (step === 'done' && data.result) {
+    const r = data.result;
+    if (r.persistentLogin && r.timeoutDays) message += ` Stay logged in is on (logs out after ${r.timeoutDays} days without use).`;
+  }
+  setStatus('keeperVaultMessage', message, tone);
+
+  const link = $('keeperVaultLink');
+  const sso = step === 'sso' && /^https:\/\//.test(String(data.ssoUrl || ''));
+  $('keeperVaultLinkRow').hidden = !sso;
+  if (sso) link.href = data.ssoUrl; else link.removeAttribute('href');
+
+  const options = Array.isArray(data.options) ? data.options : [];
+  const showOptions = ['device_approval', 'data_key', 'two_factor'].includes(step) && options.length > 0;
+  $('keeperVaultOptionRow').hidden = !showOptions;
+  const optionsKey = `${step}|${options.map((o) => `${o.id}:${o.label}`).join('|')}`;
+  if (showOptions && optionsKey !== keeperVault.optionsKey) {
+    const select = $('keeperVaultOption');
+    select.innerHTML = '';
+    for (const option of options) {
+      const el = document.createElement('option');
+      el.value = option.id;
+      el.textContent = option.label;
+      el.dataset.kind = option.kind || '';
+      select.appendChild(el);
+    }
+  }
+  keeperVault.optionsKey = showOptions ? optionsKey : '';
+  keeperVaultSyncPushButton();
+
+  if (step === 'sso') keeperVaultShowInput('SSO login token', 'token');
+  else if (step === 'device_approval') keeperVaultShowInput('Code (if you were sent one)', 'code');
+  else if (step === 'two_factor') keeperVaultShowInput('Two-factor code', 'code');
+  else if (step === 'password') keeperVaultShowInput('Master password', 'password');
+  else keeperVaultShowInput('', '');
+  if (changed) $('keeperVaultInput').value = '';
+
+  $('btnKeeperVaultResume').hidden = !['device_approval', 'data_key'].includes(step);
+  $('btnKeeperVaultPassword').hidden = step !== 'sso';
+  $('btnKeeperVaultCancel').hidden = final;
+  $('keeperVaultActionRow').hidden = final;
+}
+
+function keeperVaultSyncPushButton() {
+  const select = $('keeperVaultOption');
+  const picked = select.options[select.selectedIndex];
+  const kind = picked ? picked.dataset.kind : '';
+  $('btnKeeperVaultPush').hidden = kind === 'code';
+}
+
+function keeperVaultSchedule() {
+  clearTimeout(keeperVault.timer);
+  keeperVault.timer = setTimeout(keeperVaultPoll, 2000);
+}
+
+async function keeperVaultPoll() {
+  let view = null;
+  try {
+    view = await keeperVaultCall({ action: 'status' });
+  } catch (error) {
+    setStatus('keeperVaultMessage', `Could not read the Keeper sign-in (${error.message}). Retrying.`, 'warn');
+    if (keeperVault.shown) keeperVaultSchedule();
+    return;
+  }
+  renderKeeperVault(view);
+  if (view && view.active) keeperVaultSchedule();
+}
+
+async function keeperVaultAnswer(kind, extra = {}) {
+  const view = await keeperVaultCall({ action: 'answer', nonce: keeperVault.nonce, kind, ...extra });
+  renderKeeperVault(view);
+  keeperVaultSchedule();
+}
+
+$('btnKeeperVault').addEventListener('click', async () => {
+  keeperVault.shown = true;
+  keeperVault.step = '';
+  $('btnKeeperVault').disabled = true;
+  try {
+    const view = await keeperVaultCall({ action: 'start', stayLoggedIn: $('keeperVaultStay').checked });
+    renderKeeperVault(view);
+    keeperVaultSchedule();
+  } catch (error) {
+    $('keeperVaultPanel').hidden = false;
+    setStatus('keeperVaultMessage', `Keeper sign-in could not start: ${error.message}`, 'bad');
+    $('btnKeeperVault').disabled = false;
+  }
+});
+$('keeperVaultOption').addEventListener('change', keeperVaultSyncPushButton);
+$('btnKeeperVaultPush').addEventListener('click', () => {
+  keeperVaultAnswer('push', { channel: $('keeperVaultOption').value })
+    .catch((e) => setStatus('keeperVaultMessage', e.message, 'bad'));
+});
+$('btnKeeperVaultSubmit').addEventListener('click', () => {
+  const input = $('keeperVaultInput');
+  const value = input.value.trim();
+  if (!value) { setStatus('keeperVaultMessage', 'Paste or type the answer first.', 'warn'); return; }
+  input.value = '';
+  const kind = $('keeperVaultInputRow').dataset.kind || 'token';
+  const channel = $('keeperVaultOptionRow').hidden ? '' : $('keeperVaultOption').value;
+  keeperVaultAnswer(kind, { value, channel })
+    .catch((e) => setStatus('keeperVaultMessage', e.message, 'bad'));
+});
+$('keeperVaultInput').addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') { event.preventDefault(); $('btnKeeperVaultSubmit').click(); }
+});
+$('btnKeeperVaultResume').addEventListener('click', () => {
+  keeperVaultAnswer('resume').catch((e) => setStatus('keeperVaultMessage', e.message, 'bad'));
+});
+$('btnKeeperVaultPassword').addEventListener('click', () => {
+  keeperVaultAnswer('use_password').catch((e) => setStatus('keeperVaultMessage', e.message, 'bad'));
+});
+$('btnKeeperVaultCancel').addEventListener('click', () => {
+  keeperVaultCall({ action: 'cancel' })
+    .then((view) => { renderKeeperVault(view); keeperVaultSchedule(); })
+    .catch((e) => setStatus('keeperVaultMessage', e.message, 'bad'));
+});
+keeperVaultPoll().catch(() => {});
+// ---- end Keeper vault reconnect ----

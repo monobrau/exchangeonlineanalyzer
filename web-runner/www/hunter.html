@@ -278,6 +278,35 @@
       <button type="button" id="btnKeeperUse">Use this account</button>
       <button type="button" id="btnKeeperSkip">Sign in without Keeper</button>
     </div>
+    <!-- Keeper vault reconnect: signs Keeper Commander on the server back in through Keeper SSO. -->
+    <div class="row" id="keeperVaultRow">
+      <button type="button" id="btnKeeperVault" title="Signs Keeper Commander on the server back in through Keeper SSO, so the Keeper account list refreshes and passwords fill. This is not the Microsoft 365 sign-in.">Reconnect Keeper vault</button>
+      <label title="Turns on Keeper's Stay logged in for this server with a 30-day timeout (or the Keeper admin limit), so this is rarely needed"><input type="checkbox" id="keeperVaultStay" checked /> Stay logged in on the server</label>
+      <span id="keeperVaultStatus" class="status"></span>
+    </div>
+    <div id="keeperVaultPanel" hidden>
+      <p id="keeperVaultMessage" class="status"></p>
+      <div class="row" id="keeperVaultLinkRow" hidden>
+        <a id="keeperVaultLink" href="#" target="_blank" rel="noopener noreferrer">Open the Keeper SSO sign-in</a>
+      </div>
+      <div class="row" id="keeperVaultOptionRow" hidden>
+        <label>Method
+          <select id="keeperVaultOption"></select>
+        </label>
+        <button type="button" id="btnKeeperVaultPush">Send</button>
+      </div>
+      <div class="row" id="keeperVaultInputRow" hidden>
+        <label><span id="keeperVaultInputLabel">SSO login token</span>
+          <input type="password" id="keeperVaultInput" autocomplete="off" spellcheck="false" />
+        </label>
+        <button type="button" id="btnKeeperVaultSubmit">Submit</button>
+      </div>
+      <div class="row" id="keeperVaultActionRow">
+        <button type="button" id="btnKeeperVaultResume" hidden>Continue</button>
+        <button type="button" id="btnKeeperVaultPassword" hidden>Use the master password instead</button>
+        <button type="button" id="btnKeeperVaultCancel">Cancel</button>
+      </div>
+    </div>
     <div class="row" id="autoRepullRow">
       <label><input type="checkbox" id="autoRepull" checked /> Pull a longer window automatically</label>
     </div>
