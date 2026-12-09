@@ -119,8 +119,13 @@ function Get-KeeperVaultSigninView {
         return $view
     }
     $view.step = $step
-    foreach ($name in @('message', 'note', 'ssoUrl', 'user', 'nonce', 'startedUtc', 'updatedUtc')) {
+    foreach ($name in @('message', 'note', 'ssoUrl', 'user', 'nonce')) {
         if ($state.PSObject.Properties[$name] -and $state.$name) { $view[$name] = [string]$state.$name }
+    }
+    foreach ($name in @('startedUtc', 'updatedUtc')) {
+        if (-not ($state.PSObject.Properties[$name] -and $state.$name)) { continue }
+        $when = $state.$name
+        $view[$name] = if ($when -is [datetime]) { $when.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') } else { [string]$when }
     }
     if ($state.PSObject.Properties['cloud']) { $view.cloud = [bool]$state.cloud }
     if ($view.Contains('ssoUrl') -and $view.ssoUrl -notmatch '^https://') { $view.Remove('ssoUrl') }

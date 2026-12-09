@@ -57,6 +57,14 @@ Describe 'Reconnect Keeper vault (server-side Commander sign-in)' {
         $view.result.count | Should -Be 3
     }
 
+    It 'returns times as UTC ISO text' {
+        $paths = New-TestPaths
+        New-Item -ItemType Directory -Path $paths.Dir | Out-Null
+        '{"nonce":"n1","pid":0,"step":"done","startedUtc":"2026-12-09T04:23:09Z"}' | Set-Content -LiteralPath $paths.State
+        $view = Invoke-KeeperVaultSigninRequest -Paths $paths -RequestJson '{"action":"status"}'
+        $view.startedUtc | Should -Be '2026-12-09T04:23:09Z'
+    }
+
     It 'calls a sign-in whose helper died an error' {
         $paths = New-TestPaths
         New-Item -ItemType Directory -Path $paths.Dir | Out-Null
