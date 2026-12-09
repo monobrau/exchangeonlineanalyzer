@@ -1650,6 +1650,58 @@ function Invoke-RemediationWorkerCommand {
             return "REMEDIATE_CONNECTORS:$payload"
         }
 
+        if ($Command -match '^REMEDIATE_TENANT_DOMAINS') {
+            # Threat hunter tenant auto-pick: this tenant's accepted domains (Exchange) and verified domains (Graph).
+            $domainList = New-Object System.Collections.Generic.List[string]
+            $domainSources = New-Object System.Collections.Generic.List[string]
+            $domainErrors = [ordered]@{}
+            if ($ExchangeAuthenticated) {
+                try {
+                    if (-not (Get-Command Get-AcceptedDomain -ErrorAction SilentlyContinue)) { throw 'Get-AcceptedDomain is not available in this session' }
+                    foreach ($acceptedDomain in @(Get-AcceptedDomain -ErrorAction Stop)) {
+                        if (-not $acceptedDomain) { continue }
+                        $domainName = ([string]$acceptedDomain.DomainName).Trim().ToLowerInvariant()
+                        if ($domainName -and -not $domainList.Contains($domainName)) { [void]$domainList.Add($domainName) }
+                    }
+                    [void]$domainSources.Add('exchange')
+                }
+                catch { $domainErrors['exchange'] = $_.Exception.Message }
+            }
+            $hasGraphToken = $GraphAuthenticated -and (Get-Command Get-GraphRestBearerToken -ErrorAction SilentlyContinue) -and -not [string]::IsNullOrWhiteSpace((Get-GraphRestBearerToken))
+            if ($hasGraphToken) {
+                try {
+                    $graphDomains = @(Invoke-GraphRestPaged -Uri 'https://graph.microsoft.com/v1.0/domains?$select=id,isVerified')
+                    # Invoke-GraphRestPaged can return one comma-protected ArrayList; flatten it.
+                    $graphDomains = @($graphDomains | ForEach-Object { $_ })
+                    foreach ($graphDomain in $graphDomains) {
+                        if (-not $graphDomain) { continue }
+                        if ($null -ne $graphDomain.isVerified -and -not [bool]$graphDomain.isVerified) { continue }
+                        $domainName = ([string]$graphDomain.id).Trim().ToLowerInvariant()
+                        if ($domainName -and -not $domainList.Contains($domainName)) { [void]$domainList.Add($domainName) }
+                    }
+                    [void]$domainSources.Add('graph')
+                }
+                catch {
+                    $msg = $_.Exception.Message
+                    if ($_.Exception.InnerException) { $msg = $_.Exception.InnerException.Message }
+                    $domainErrors['graph'] = $msg
+                }
+            }
+            if ($domainSources.Count -eq 0) {
+                if ($domainErrors.Count -gt 0) {
+                    $why = ($domainErrors.GetEnumerator() | ForEach-Object { "$($_.Key): $($_.Value)" }) -join '; '
+                    return "REMEDIATE_FAILED:Tenant domains could not be read. $why"
+                }
+                return 'REMEDIATE_FAILED:Tenant domains need Exchange or Graph sign-in for this tenant.'
+            }
+            $domainPayload = [ordered]@{
+                Domains = @($domainList.ToArray())
+                Sources = @($domainSources.ToArray())
+                Errors  = $domainErrors
+            } | ConvertTo-Json -Compress -Depth 4
+            return "REMEDIATE_TENANT_DOMAINS:$domainPayload"
+        }
+
         if ($Command -match '^REMEDIATE_HUNTER_USERS') {
             # Multi-account hunter: list enabled users in the tenant over Graph REST (the worker's Graph token).
             if (-not $GraphAuthenticated) {
