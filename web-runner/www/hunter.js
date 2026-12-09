@@ -152,7 +152,7 @@ function setStatus(id, text, tone) {
 function setBusy(busy) {
   state.busyDepth = Math.max(0, (state.busyDepth || 0) + (busy ? 1 : -1));
   state.busy = state.busyDepth > 0;
-  ['btnRefresh', 'btnScan', 'btnMultiScan', 'btnTriage', 'btnEnrich', 'btnNotes', 'btnReviseReview', 'btnReviseNotes', 'btnPost', 'btnRepull', 'btnReviewAgain', 'btnTenants', 'btnFindUser', 'btnReturn', 'btnSetStatus', 'btnAddTenant', 'btnRemoveTenant', 'btnTenantAuto', 'btnExoAuth', 'btnGraphAuth'].forEach((id) => {
+  ['btnRefresh', 'btnScan', 'btnMultiScan', 'btnTriage', 'btnEnrich', 'btnNotes', 'btnReviseReview', 'btnReviseNotes', 'btnPost', 'btnRepull', 'btnReviewAgain', 'btnTenants', 'btnFindUser', 'btnReturn', 'btnSetStatus', 'btnAddTenant', 'btnSignIn', 'btnRemoveTenant', 'btnTenantAuto', 'btnExoAuth', 'btnGraphAuth'].forEach((id) => {
     const el = $(id);
     if (el) el.disabled = state.busy;
   });
@@ -1162,6 +1162,8 @@ function syncTenantAuth() {
   if ($('tenantEmpty')) $('tenantEmpty').hidden = !empty;
   const tenant = selectedTenant();
   if ($('btnRemoveTenant')) $('btnRemoveTenant').hidden = !tenant;
+  // Sign in with Keeper stays available with no tenant; it hides once Exchange and Graph are both signed in.
+  if ($('btnSignIn')) $('btnSignIn').hidden = Boolean(tenant && tenant.exchangeAuthenticated && tenant.graphAuthenticated);
   if ($('btnTenantAuto')) $('btnTenantAuto').hidden = empty;
   if ($('btnExoAuth')) $('btnExoAuth').hidden = !(tenant && !tenant.exchangeAuthenticated);
   if ($('btnGraphAuth')) $('btnGraphAuth').hidden = !(tenant && tenant.exchangeAuthenticated && !tenant.graphAuthenticated);
@@ -1271,6 +1273,7 @@ async function loadTicket(ticketId) {
   state.tenantManual = false;
   await refreshTenants();
   autoPickTenant({ fetch: true }).catch(() => {});
+  previewKeeperForTicket();
   renderTickets();
   setStatus('queueStatus', `Loaded ticket #${data.ticketId}.`);
   await claimTicket();
@@ -2706,10 +2709,24 @@ function keeperClientName() {
   return typed;
 }
 
-async function resolveKeeperForHunter(client) {
+// One Keeper lookup per client at a time, so the page preview and the sign-in button share one picker.
+let keeperPending = null;
+
+function resolveKeeperForHunter(client) {
+  const name = String(client || '').replace(/[|\r\n]/g, ' ').trim();
+  if (!name) return Promise.resolve(null);
+  if (keeperPage && keeperPage.client === name) return Promise.resolve(keeperPage.account || null);
+  if (keeperPending && keeperPending.client === name) return keeperPending.promise;
+  const promise = resolveKeeperForHunterNow(name).finally(() => {
+    if (keeperPending && keeperPending.promise === promise) keeperPending = null;
+  });
+  keeperPending = { client: name, promise };
+  return promise;
+}
+
+async function resolveKeeperForHunterNow(client) {
   const name = String(client || '').replace(/[|\r\n]/g, ' ').trim();
   if (!name) return null;
-  if (keeperPage && keeperPage.client === name) return keeperPage.account || null;
   setStatus('authStatus', 'Reading Keeper for this client. The first lookup can take a couple of minutes.');
   let data = null;
   try {
@@ -2760,9 +2777,40 @@ async function autoPickAfterSignIn() {
   await autoPickTenant({ fetch: true }).catch(() => {});
 }
 
+// One click: find the Keeper login, add a tenant if there is none, then sign in to whatever is missing.
+async function signInWithKeeper() {
+  let tenant = selectedTenant();
+  if (!tenant) {
+    await addTenant();
+    tenant = selectedTenant();
+    if (!tenant) throw new Error('A tenant could not be added. Click Connect tenant and try again.');
+  }
+  if (!tenant.exchangeAuthenticated) {
+    await exchangeAuth();
+    await refreshTenants();
+    tenant = selectedTenant();
+  }
+  if (tenant && tenant.exchangeAuthenticated && !tenant.graphAuthenticated) await graphAuth();
+}
+
+// The client name for the Keeper lookup without prompting: the ticket, else the selected tenant's organization.
+function keeperClientNameQuiet() {
+  const fromTicket = state.ticket ? cleanClientName(state.ticket.companyName) : '';
+  if (fromTicket) return fromTicket;
+  const tenant = selectedTenant();
+  return tenant ? cleanClientName(tenant.exoOrganizationName || tenant.graphTenantName) : '';
+}
+
+// Show the matched Keeper account (or the picker) as soon as a ticket loads, before any tenant exists.
+function previewKeeperForTicket() {
+  const client = keeperClientNameQuiet();
+  if (!client || keeperPage) return;
+  resolveKeeperForHunter(client).catch(() => {});
+}
+
 async function exchangeAuth() {
   const tenant = selectedTenant();
-  if (!tenant) throw new Error('Add a tenant first.');
+  if (!tenant) throw new Error('Click Connect tenant first, or use Sign in with Keeper.');
   const client = keeperClientName();
   const keeper = await resolveKeeperForHunter(client);
   setStatus('authStatus', keeper ? `Opening Exchange sign-in for ${keeper.title}…` : 'Opening a sign-in window for Exchange…');
@@ -2908,6 +2956,10 @@ $('btnTenantAuto').addEventListener('click', () => {
   state.tenantManual = false;
   state.domainTried.clear();
   autoPickTenant({ fetch: true, force: true }).catch((e) => setStatus('tenantMatch', e.message, 'bad'));
+});
+$('btnSignIn').addEventListener('click', () => {
+  setBusy(true);
+  signInWithKeeper().catch((e) => setStatus('authStatus', e.message, 'bad')).finally(() => setBusy(false));
 });
 $('btnRemoveTenant').addEventListener('click', () => {
   setBusy(true);
