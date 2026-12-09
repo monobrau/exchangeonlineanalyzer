@@ -16,48 +16,66 @@ $script:MemberberryPathCache = $null
     - Current directory (if running from memberberry folder)
     - Checks config.json for custom path
 #>
+function Test-MemberberryPathUsable {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
+    # Windows drive letters throw under ErrorActionPreference Stop on Linux.
+    if ([System.IO.Path]::DirectorySeparatorChar -eq '/' -and $Path -match '^[A-Za-z]:[\\/]') {
+        return $false
+    }
+    try {
+        return [bool](Test-Path -LiteralPath $Path -ErrorAction SilentlyContinue)
+    } catch {
+        return $false
+    }
+}
+
 function Get-MemberberryScriptPath {
     # Return cached path if available
     if ($script:MemberberryPathCache) {
         return $script:MemberberryPathCache
     }
-    
-    $possiblePaths = @(
-        "c:\git\memberberry",
-        "$env:USERPROFILE\Documents\memberberry",
-        $PSScriptRoot  # Current script directory
-    )
-    
-    # Check if we're already in a memberberry directory
+
+    $possiblePaths = New-Object System.Collections.Generic.List[string]
+    if ($env:MEMBERBERRY_ROOT) { [void]$possiblePaths.Add($env:MEMBERBERRY_ROOT) }
+    if ([System.IO.Path]::DirectorySeparatorChar -eq '/') {
+        [void]$possiblePaths.Add('/opt/memberberry')
+        [void]$possiblePaths.Add('/var/lib/memberberry')
+        if ($env:HOME) { [void]$possiblePaths.Add((Join-Path $env:HOME 'memberberry')) }
+    } else {
+        [void]$possiblePaths.Add('C:\git\memberberry')
+        [void]$possiblePaths.Add('C:\Git\memberberry')
+        if ($env:USERPROFILE) { [void]$possiblePaths.Add((Join-Path $env:USERPROFILE 'Documents\memberberry')) }
+    }
+    [void]$possiblePaths.Add($PSScriptRoot)
+
     foreach ($path in $possiblePaths) {
-        if (Test-Path $path) {
-            $cleanTicketPath = Join-Path $path "clean-ticket.ps1"
-            if (Test-Path $cleanTicketPath) {
-                $script:MemberberryPathCache = $path
-                return $path
-            }
+        if (-not (Test-MemberberryPathUsable $path)) { continue }
+        $cleanTicketPath = Join-Path $path 'clean-ticket.ps1'
+        if (Test-MemberberryPathUsable $cleanTicketPath) {
+            $script:MemberberryPathCache = $path
+            return $path
         }
     }
-    
-    # Check config.json for custom path (if running from memberberry context)
+
     foreach ($path in $possiblePaths) {
-        $configPath = Join-Path $path "config.json"
-        if (Test-Path $configPath) {
-            try {
-                $config = Get-Content $configPath -Raw | ConvertFrom-Json
-                if ($config.memberberry_path -and (Test-Path $config.memberberry_path)) {
-                    $cleanTicketPath = Join-Path $config.memberberry_path "clean-ticket.ps1"
-                    if (Test-Path $cleanTicketPath) {
-                        $script:MemberberryPathCache = $config.memberberry_path
-                        return $config.memberberry_path
-                    }
+        if (-not (Test-MemberberryPathUsable $path)) { continue }
+        $configPath = Join-Path $path 'config.json'
+        if (-not (Test-MemberberryPathUsable $configPath)) { continue }
+        try {
+            $config = Get-Content -LiteralPath $configPath -Raw -ErrorAction Stop | ConvertFrom-Json
+            if ($config.memberberry_path -and (Test-MemberberryPathUsable $config.memberberry_path)) {
+                $cleanTicketPath = Join-Path $config.memberberry_path 'clean-ticket.ps1'
+                if (Test-MemberberryPathUsable $cleanTicketPath) {
+                    $script:MemberberryPathCache = $config.memberberry_path
+                    return $config.memberberry_path
                 }
-            } catch {
-                # Ignore config errors
             }
+        } catch {
+            # Ignore config errors
         }
     }
-    
+
     return $null
 }
 
@@ -350,7 +368,7 @@ function New-MemberberrySlimPackage {
         [Parameter(Mandatory=$false)]
         [string]$MemberberryPath = ""
     )
-    $mbPath = if ($MemberberryPath -and (Test-Path $MemberberryPath)) { $MemberberryPath } else { Get-MemberberryScriptPath }
+    $mbPath = if ($MemberberryPath -and (Test-MemberberryPathUsable $MemberberryPath)) { $MemberberryPath } else { Get-MemberberryScriptPath }
     if (-not $mbPath) {
         Write-Warning "Memberberry not found. Cannot create slim package."
         return $null

@@ -1,5 +1,11 @@
 # Settings and Configuration Files (may contain API keys and sensitive data)
 settings.json
+web-runner/ai-review.settings.json
+web-runner/client-note.settings.json
+web-runner/mcp-log.settings.json
+web-runner/keeper-login.settings.json
+web-runner/keeper-vault.index.json
+web-runner/keeper-vault.status.json
 settings-location.config
 *.config
 
@@ -76,3 +82,9 @@ Release/
 
 # Archived: Python web API was removed from this repo (see C:\git\archives\exchangeonlineanalyzer-web-archive.tgz).
 
+# Email triage local notes and generated packs
+ClientNotes/
+Triage_*/
+
+web-runner/incident-sync.settings.json
+__pycache__/
