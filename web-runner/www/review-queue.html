@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Watcher review queue</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <style>
+    :root { font-family: Segoe UI, system-ui, sans-serif; color: #1a1a1a; background: #f4f6f8; }
+    html, body { height: 100%; }
+    body { margin: 0; padding: 0.6rem 0.85rem 0.75rem; box-sizing: border-box; display: flex; flex-direction: column; height: 100vh; overflow: hidden; }
+    h1 { margin: 0 0 0.2rem; font-size: 1.15rem; }
+    h2 { font-size: 1.02rem; margin: 0 0 0.45rem; }
+    h3 { font-size: 0.95rem; margin: 0.75rem 0 0.3rem; }
+    .intro { margin: 0 0 0.45rem; }
+    .layout { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.2fr); gap: 0.65rem; }
+    @media (max-width: 1100px) { .layout { grid-template-columns: 1fr; overflow: auto; } }
+    .card { background: #fff; border: 1px solid #d0d7de; border-radius: 8px; padding: 0.75rem 0.9rem; min-height: 0; display: flex; flex-direction: column; overflow: auto; }
+    button { margin: 0.25rem 0.35rem 0.25rem 0; padding: 0.45rem 0.85rem; cursor: pointer; border-radius: 6px; border: 1px solid #8c959f; background: #f6f8fa; }
+    button.primary { background: #0969da; color: #fff; border-color: #0969da; }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    a { color: #0969da; }
+    a#btnManage { display: inline-block; margin: 0.55rem 0 0; padding: 0.45rem 0.85rem; border-radius: 6px; border: 1px solid #0969da; background: #0969da; color: #fff; text-decoration: none; }
+    a#btnManage[hidden] { display: none !important; }
+    .muted { color: #57606a; font-size: 0.9rem; }
+    label { display: inline-flex; align-items: center; gap: 0.35rem; margin-right: 1rem; margin-bottom: 0.35rem; }
+    .row { display: flex; flex-wrap: wrap; gap: 0.35rem 1rem; align-items: center; margin-bottom: 0.45rem; }
+    select, textarea { padding: 0.35rem; }
+    select { min-width: 12rem; }
+    textarea { width: 100%; min-height: 4.5rem; box-sizing: border-box; font: inherit; }
+    .queue { flex: 1; min-height: 8rem; overflow: auto; border: 1px solid #eaeef2; border-radius: 6px; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.92rem; table-layout: fixed; }
+    table.signins { table-layout: auto; }
+    table.signins th, table.signins td { width: auto; white-space: normal; }
+    th, td { text-align: left; padding: 0.4rem 0.45rem; border-bottom: 1px solid #eaeef2; vertical-align: middle; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    th:nth-child(1), td:nth-child(1) { width: 5.2rem; }
+    th:nth-child(2), td:nth-child(2) { width: 9.2rem; }
+    th:nth-child(3), td:nth-child(3) { width: 8rem; }
+    th:nth-child(5), td:nth-child(5) { width: 8rem; }
+    th:nth-child(6), td:nth-child(6) { width: 6rem; }
+    th:nth-child(7), td:nth-child(7) { width: 8.5rem; }
+    thead th { position: sticky; top: 0; background: #fff; z-index: 1; }
+    tr.item { cursor: pointer; }
+    tr.item:hover { background: #f6f8fa; }
+    tr.item.selected, tr.item:focus-within { background: #ddf4ff; }
+    button.ticketId, button.recLink { margin: 0; padding: 0; border: 0; background: none; color: #0969da; font: inherit; cursor: pointer; text-align: left; text-decoration: underline; max-width: 100%; }
+    button.recLink { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; width: 100%; }
+    details.recs { flex: 0 0 auto; margin-top: 0.45rem; }
+    details.recs summary { cursor: pointer; font-weight: 600; }
+    details.recs ul { max-height: 9rem; overflow: auto; }
+    .state-pending { color: #9a6700; font-weight: 600; }
+    .state-reviewed { color: #1a7f37; font-weight: 600; }
+    .state-dismissed { color: #57606a; font-weight: 600; }
+    dl.facts { display: grid; grid-template-columns: 10rem minmax(0, 1fr); gap: 0.25rem 0.75rem; margin: 0; font-size: 0.92rem; }
+    dl.facts dt { color: #424a53; font-weight: 600; }
+    dl.facts dd { margin: 0; overflow-wrap: anywhere; }
+    ul.compact { margin: 0.15rem 0 0; padding-left: 1.2rem; }
+    pre { background: #fff; color: #1a1a1a; border: 1px solid #d0d7de; border-left: 4px solid #0969da; padding: 0.75rem; border-radius: 6px; overflow: auto; white-space: pre-wrap; font-size: 0.92rem; line-height: 1.4; margin: 0; }
+    #clientQuestions { white-space: pre-wrap; overflow-wrap: anywhere; }
+    .clientHead { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+    .clientHead h3 { margin-bottom: 0.3rem; }
+    #btnCopyClient { margin: 0.75rem 0 0.3rem; }
+    details.collapsed-list { grid-column: 1 / -1; margin: 0.15rem 0 0.25rem; }
+    details.collapsed-list summary { cursor: pointer; font-weight: 600; }
+    details.collapsed-list ul { margin: 0.25rem 0 0.15rem; padding-left: 1.2rem; }
+    .status { min-height: 1.2rem; margin: 0.35rem 0; }
+    .bad { color: #a40e26; }
+    .badge { display: inline-block; max-width: 100%; padding: 0.12rem 0.45rem; border-radius: 999px; font-size: 0.75rem; font-weight: 700; line-height: 1.3; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; }
+    .badge-false { background: #dafbe1; color: #116329; }
+    .badge-true { background: #ffebe9; color: #a40e26; }
+    .badge-authorized { background: #ddf4ff; color: #0550ae; }
+    .badge-next { background: #fff8c5; color: #7d4e00; }
+    .badge-person { background: #eaeef2; color: #424a53; }
+    .verdict { font-weight: 700; }
+    .tenant-change { color: #9a3412; font-weight: 700; }
+    #detailEmpty[hidden], #detail[hidden] { display: none !important; }
+  </style>
+</head>
+<body>
+  <h1>Watcher review queue</h1>
+  <p class="intro muted">Every ticket watcher result lands here first, including tickets left for a person. Mark reviewed, Dismiss, and Reopen only change the queue on this PC. Nothing is written to the ticket, no note is posted, and the ticket status does not change. <a href="hunter.html">Back to Security board</a></p>
+  <div class="layout">
+    <section class="card">
+      <div class="row">
+        <h2 style="margin:0">Results</h2>
+        <label>Show
+          <select id="filterState">
+            <option value="pending">Pending review</option>
+            <option value="reviewed">Reviewed</option>
+            <option value="dismissed">Dismissed</option>
+            <option value="all">All</option>
+          </select>
+        </label>
+        <label>Verdict
+          <select id="filterVerdict">
+            <option value="all">All</option>
+            <option value="False positive">False positive</option>
+            <option value="True positive">True positive</option>
+            <option value="Authorized activity">Authorized activity</option>
+            <option value="Next steps">Next steps</option>
+          </select>
+        </label>
+        <button type="button" id="btnRefresh">Refresh</button>
+      </div>
+      <p id="listStatus" class="status muted"></p>
+      <div class="queue">
+        <table>
+          <thead>
+            <tr><th>Ticket</th><th>Verdict</th><th>Company</th><th>Summary</th><th>Outcome</th><th>State</th><th>Checked</th></tr>
+          </thead>
+          <tbody id="itemRows"></tbody>
+        </table>
+      </div>
+      <details class="recs" id="appRecommendationsWrap">
+        <summary id="appRecommendationsSummary">App recommendations</summary>
+        <ul id="appRecommendations" class="compact muted"><li>None yet.</li></ul>
+      </details>
+    </section>
+    <section class="card">
+      <p id="detailEmpty" class="muted">Choose a result to review it.</p>
+      <div id="detail" hidden>
+        <h2 id="detailTitle"></h2>
+        <dl class="facts" id="detailFacts"></dl>
+        <h3>Keeper</h3>
+        <dl class="facts" id="detailKeeper"></dl>
+        <h3>Logs</h3>
+        <dl class="facts" id="detailLogs"></dl>
+        <div id="entraUpload" hidden>
+          <h3>Entra portal sign-ins</h3>
+          <p class="muted">Graph cannot download interactive sign-in logs for this tenant. Download them from the Entra portal and upload the CSV here. Unified audit sign-ins above are still kept.</p>
+          <p><a id="entraPortal" href="https://entra.microsoft.com/#view/Microsoft_AAD_IAM/ActiveDirectoryMenuBlade/~/SignIns" target="_blank" rel="noopener noreferrer">Open Entra sign-in logs</a></p>
+          <div class="row">
+            <input type="file" id="entraFile" accept=".csv,text/csv" />
+            <button type="button" id="btnEntraUpload">Upload CSV</button>
+          </div>
+          <p id="entraStatus" class="status muted"></p>
+          <div class="queue" id="entraRowsWrap" hidden>
+            <table class="signins">
+              <thead>
+                <tr><th>Time</th><th>User</th><th>App</th><th>IP</th><th>Location</th><th>Status</th></tr>
+              </thead>
+              <tbody id="entraRows"></tbody>
+            </table>
+          </div>
+        </div>
+        <h3>Hatz review</h3>
+        <dl class="facts" id="detailReviewFacts"></dl>
+        <pre id="detailReviewText"></pre>
+        <div class="row">
+          <a id="btnManage" href="#" target="_blank" rel="noopener noreferrer" hidden>Open in Manage</a>
+        </div>
+        <div class="clientHead">
+          <h3>For the client</h3>
+          <button type="button" id="btnCopyClient">Copy</button>
+        </div>
+        <pre id="clientQuestions"></pre>
+        <h3>Queue</h3>
+        <dl class="facts" id="detailQueue"></dl>
+        <label for="reviewNote" style="margin-top:0.5rem">Reviewer note (optional, stays on this PC)</label>
+        <textarea id="reviewNote" maxlength="2000"></textarea>
+        <div class="row">
+          <button type="button" class="primary" id="btnReviewed">Mark reviewed</button>
+          <button type="button" id="btnDismiss">Dismiss</button>
+          <button type="button" id="btnReopen">Reopen</button>
+        </div>
+        <p id="actionStatus" class="status"></p>
+      </div>
+    </section>
+  </div>
+  <script src="review-queue.js"></script>
+</body>
+</html>
